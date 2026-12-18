@@ -1,0 +1,4 @@
+- insert:
+    - id: teaching-probe
+      name: '@local/teaching-probe'
+      config: {}
