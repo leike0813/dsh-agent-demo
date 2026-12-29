@@ -28,9 +28,9 @@
 
 ## 5. 整合与交付
 
-- [ ] 5.1 IP-07 核对跟踪和未跟踪差异，完成请求透传、授权泄露边界与原生 UX 独立复核，处理问题并同步项目状态、操作说明与能力矩阵。运行 `node --test`、`node examples/demo.mjs`、`git diff --check` 和 `openspec validate restore-teaching-data-layer --strict --no-interactive`。
+- [x] 5.1 IP-07 核对跟踪和未跟踪差异，完成请求透传、授权泄露边界与原生 UX 独立复核，处理问题并同步项目状态、操作说明与能力矩阵。运行 `node --test`、`node examples/demo.mjs`、`git diff --check` 和 `openspec validate restore-teaching-data-layer --strict --no-interactive`。
 - [ ] 5.2 IP-07 运行 `openspec instructions delivery --change restore-teaching-data-layer --json`，逐项核对 C-01–05 和 S-01–09 的实际证据、审查及未验项，完成交付记录后再勾选。中途交接须保留失败、阻塞与续做条件，不视作最终完成。
 
-## 续做入口
+## 归档说明
 
-运行 `openspec instructions apply --change restore-teaching-data-layer --json` 核对任务与依赖。从 4.2 继续，先看[交接记录](delivery.md#未完成事项与下一步)和[双栏走查](../../../docs/scenarios.md#双栏走查)，在私人交互终端登录，不转发登录地址。
+2026-12-29，教师确认同步规格并保留未测项归档。4.2、4.3 保留未实测部分，5.2 不作全项验收通过。见[归档记录](delivery.md#未完成事项与下一步)和[双栏走查](../../../../docs/scenarios.md#双栏走查)。

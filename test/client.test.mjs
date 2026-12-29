@@ -60,6 +60,12 @@ test('相同事件数换题后默认角色摘录变化；固定到应用请求�
     assert.equal(focus(past).answer, undefined)
     assert.equal(focus(past).assembled.request.parts[0].fragmentId, current.prompt.seq)
     assert.equal(position({ records: view.records }, fixed).row, undefined)
+    const next = { kind: 'prompt_received', seq: 6, text: '接下来呢？' }
+    const pinned = focus([...records, { kind: 'turn_started', seq: 5, turn: 2 }, next])
+    assert.equal(pinned.turn, 2)
+    assert.deepEqual([...pinned.latest], [next])
+    assert.equal(pinned.answer, undefined)
+    assert.equal(pinned.assembled, undefined)
   }
 })
 

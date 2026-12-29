@@ -302,7 +302,7 @@
     const tool = latest.findLast(r => r.kind.startsWith('tool_'))
     const answer = latest.findLast(r => r.kind === 'model_reply' || r.kind === 'tool_request')
     const assembled = latest.findLast(r => r.request)
-    return { prompt, answer, tool, assembled }
+    return { prompt, answer, tool, assembled, turn: past.at(-1)?.turn ?? past[start]?.turn, latest }
   }
   if (typeof window === 'undefined') return { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus }
 
@@ -489,7 +489,8 @@
       if (row.text) return h('div', { className: 'tp-fragment', role: 'group', 'aria-label': '获准摘录' },
         full ? box('tp-quote', row.text, row.partial && h('span', { className: 'tp-cut', role: 'img', 'aria-label': '局部摘录' })) : h(Fade, { className: 'tp-excerpt', vertical }, h('span', null, row.text)))
       if (row.error) return bold(row.error)
-      if (row.read && row.kind === 'tool_request') return box('tp-row', icon('file'), row.read.alias, row.read.offset && `起始行 ${row.read.offset}`, row.read.limit && `最多 ${row.read.limit} 行`)
+      if (row.read && row.kind === 'tool_request') return box('tp-row tp-params', icon('file'), bold(row.read.alias),
+        row.read.offset && h('span', null, `起始行 ${row.read.offset}`), row.read.limit && h('span', null, `最多 ${row.read.limit} 行`))
       if (row.visibility === '截断') return h('span', { className: 'tp-cut', role: 'img', 'aria-label': '源端截断' })
       return icon('hide', '正文隐藏')
     }
@@ -557,20 +558,29 @@
         const item = bySeq.get(p.seq)
         const change = !delta ? '' : removed ? '移除' : delta.added.includes(p.id) ? '新增' : delta.changed.includes(p.id) ? '变化' : '沿用'
         return h('div', { key: `${removed}-${i}`, className: 'tp-part', 'data-change': change },
-          box('tp-row', change && bold(change), p.source, p.role !== 'definition' && labels[p.role],
-            item && button(`[${p.seq}]`, () => select(p.seq))),
-          p.name && box('tp-row', '读取', p.fields.map(field => ({ file_path: '文件', offset: '起始行', limit: '行数' })[field]).join(' · ')),
-          item?.text ? payload(item, true) : item?.error ? bold(item.error) : !p.name && icon('hide', '仅组成'))
+          box('tp-row', change && bold(change), h('span', null, p.source), p.role !== 'definition' && h('span', null, labels[p.role]),
+            item && button(`[${p.seq}]`, () => select(p.seq)), !item?.text && !item?.error && !p.name && icon('hide', '仅组成')),
+          p.name && box('tp-row', bold('读取'), p.fields.map(field => ({ file_path: '文件', offset: '起始行', limit: '行数' })[field]).join(' · ')),
+          item?.text ? payload(item, true) : item?.error && bold(item.error))
       }
-      return box('tp-parts', box('tp-row', bold(`应用组装 · ${request.id}`), request.coverage === '局部' && '局部',
-        delta && button(`对照请求 ${delta.from}`, () => select(`R${delta.from}`))),
-        parts.map((p, i) => part(p, i)), previous?.parts.filter(p => delta.removed.includes(p.id)).map((p, i) => part(p, i, true)),
+      // Group only adjacent metadata with the same role and baseline. Keep every item in order.
+      const groups = []
+      for (const [i, p] of parts.entries()) {
+        const fold = !p.name && p.seq === undefined && (!delta || delta.kept.includes(p.id))
+        const last = groups.at(-1)
+        if (!fold || !last?.fold || last.source !== p.source || last.role !== p.role)
+          groups.push({ fold, role: p.role, source: p.source, key: i, items: [] })
+        groups.at(-1).items.push(part(p, i))
+      }
+      return box('tp-parts', groups.map(({ source, key, items }) => items.length === 1 ? items[0] :
+        h('details', { key }, h('summary', null, `${delta ? '沿用 ' : ''}${source} ×${items.length}`), items)),
+        previous?.parts.filter(p => delta.removed.includes(p.id)).map((p, i) => part(p, i, true)),
         delta?.omitted.map(seq => button(`未纳入 · 工具返回 [${seq}]`, () => select(seq), { key: seq })))
     }
-    function Scene({ row, past, current, tick, inspect, content }) {
+    function Scene({ row, frame, current, tick, inspect, content }) {
       const { from, mark } = current
-      const messages = past.filter(item => action(item).from && !item.request)
-      const { prompt, answer, tool, assembled } = focus(past)
+      const { prompt, answer, tool, assembled, latest } = frame
+      const messages = latest.filter(item => action(item).from)
       const request = assembled?.request
       const inspectItem = item => item && button(payload(item, false, true), () => inspect(item.seq), { className: 'tp-peek' })
       function node(role, body) {
@@ -578,18 +588,20 @@
         return h('div', { className: 'tp-node', 'data-role': role, 'data-lit': !!lit },
           box('tp-cap', icon(role), bold(role === 'tool' && row?.schedule ? '读取工具' : roles[role])), body)
       }
-      const slot = box('tp-slot', box('tp-row', icon('link'), bold(content ? '会话记录' : '交接记录'), h('span', null, messages.length)),
-        !messages.length && box('tp-empty'), messages.length > 3 && box('tp-tail'),
-        messages.slice(-3).map(item => {
+      const slot = box('tp-slot', box('tp-row tp-events', bold(content ? '本轮会话' : '交接记录'),
+        messages.length > 4 && h('span', null, `+${messages.length - 4}`),
+        messages.slice(-4).map(item => {
           const { title, mark } = action(item)
-          return button(box('tp-message-body', box('tp-row', icon(mark), title, item.call && ` #${item.call}`, item.added && icon('add', '会话新增')),
-            content && (item.text || item.read || item.error) && payload(item)), () => inspect(item.seq),
+          return button(box('tp-row', icon(mark), title, item.call && ` #${item.call}`, item.added && icon('add', '会话新增')), () => inspect(item.seq),
             { key: item.seq, className: 'tp-message', 'data-mark': mark, 'aria-current': item === row })
-        }),
+        })),
+        content && tool && (tool.text || tool.error) && button(payload(tool, false, true), () => inspect(tool.seq),
+          { className: 'tp-result', 'data-mark': action(tool).mark }),
         content ? request && button(box('tp-request-body', box('tp-row', icon('stack'), bold(`请求组成 ${request.id}`),
-          request.coverage === '局部' && '局部', icon('view')), summary(request), request.delta &&
-          box('tp-row', `沿用 ${request.delta.kept.length}`, `新增 ${request.delta.added.length}`, `移除 ${request.delta.removed.length}`,
-            request.delta.changed.length > 0 && `变化 ${request.delta.changed.length}`)), () => inspect(assembled.seq),
+          request.coverage === '局部' && '局部', icon('next'), request.delta &&
+          box('tp-row tp-counts', h('span', null, `沿用 ${request.delta.kept.length}`), h('strong', null, `新增 ${request.delta.added.length}`),
+            h('span', null, `移除 ${request.delta.removed.length}`), request.delta.changed.length > 0 && h('span', null, `变化 ${request.delta.changed.length}`))),
+          h('span', null, summary(request))), () => inspect(assembled.seq),
           { className: 'tp-request-card', 'aria-current': row === assembled }) : h('div', { className: 'tp-context', 'data-added': !!row?.added },
           box('tp-row', icon('stack'), bold('会话记录'), row?.added ?
             box('tp-delta', icon('add', '会话新增'), `#${row.call}`) : icon('unknown', '变化未知')),
@@ -604,14 +616,15 @@
         h(Wires, { from, mark, tick }))
     }
     function evidence(row, current, select, past) {
-      return h('aside', { className: 'tp-evidence', 'aria-label': '当前依据' },
-        box('tp-row', bold(row.request ? `请求 ${row.request.id}` : `[${row.seq}]`), row.turn !== undefined && `第 ${row.turn} 轮`,
-          row.step !== undefined && h('span', null, `步骤 ${row.step}`), index(row.ms) && h('span', null, `+${row.ms} ms`)),
-        current.from && box('tp-row', icon(current.from), roles[current.from], '→', roles.app),
+      const delta = row.request?.delta
+      return h(Fade, { className: 'tp-evidence', vertical: true, key: row.seq }, h('aside', { 'aria-label': '当前依据' },
+        box('tp-row', bold(row.request ? `请求 ${row.request.id}` : `[${row.seq}]`), row.request?.coverage === '局部' && '局部',
+          row.step !== undefined && h('span', null, `步骤 ${row.step}`), index(row.ms) && h('span', null, `+${row.ms} ms`),
+          delta && button(`对照请求 ${delta.from}`, () => select(`R${delta.from}`)),
+          row.requestSeq !== undefined && button(box('tp-row', icon('back'), `请求 [${row.requestSeq}]`), () => select(row.requestSeq)),
+          row.added && box('tp-row', icon('link'), icon('add'), '会话新增', !row.read && icon('unknown', '后续请求包含未知'))),
         row.schedule && box('tp-row', icon('file'), '课程安排表', row.text && h('span', null, 'L2')),
-        row.request ? h(RequestDetail, { request: row.request, past, select }) : current.from && payload(row, true),
-        row.added && box('tp-row', icon('stack'), `[${row.requestSeq}]`, icon('link'), icon('add', '会话新增'), `[${row.seq}]`, !row.read && icon('unknown', '后续请求包含未知')),
-        row.requestSeq !== undefined && button(box('tp-row', icon('back'), `请求 [${row.requestSeq}]`), () => select(row.requestSeq)))
+        row.request ? h(RequestDetail, { request: row.request, past, select }) : current.from && payload(row, true)))
     }
     function Board({ view, stop }) {
       const [fixed, setFixed] = useState(null), [expanded, expand] = useState(false), [replay, repeat] = useState(0)
@@ -620,6 +633,7 @@
       const { index, row, added } = position({ records }, fixed)
       useLayoutEffect(() => { if (!row) expand(false) }, [!!row])
       const current = fixed && !row ? { mark: 'gap', title: '依据已撤回' } : action(row), past = records.slice(0, index + 1)
+      const frame = focus(past)
       const canPlay = !!current.from && !stopped && !gaps.length
       const tick = `${row?.seq}-${replay}`
       const selected = useRef(null), viewport = useRef(null), locate = useRef(false), moveFocus = useRef(false)
@@ -640,9 +654,8 @@
         if (!locate.current) return
         locate.current = false
         const area = viewport.current
-        const detail = area.querySelector('.tp-evidence')
-        const bottom = detail ? detail.getBoundingClientRect().bottom - area.getBoundingClientRect().top + area.scrollTop : 0
-        area.scrollTop = bottom > area.clientHeight ? bottom - Math.max(area.clientHeight, detail.offsetHeight + 42) : 0
+        const target = current.from && area.querySelector(`[data-role=${current.from}]`)
+        area.scrollTop = target ? target.getBoundingClientRect().top - area.getBoundingClientRect().top + area.scrollTop - 12 : 0
         if (moveFocus.current) selected.current?.focus({ preventScroll: true })
         moveFocus.current = false
       }, [fixed, expanded])
@@ -669,21 +682,21 @@
         event.preventDefault(); event.stopPropagation(); action()
       }
       function control(name, label, fn, disabled, props) {
-        return button(icon(name), fn, { 'aria-label': label, disabled, ...props })
+        return button(icon(name), fn, { 'aria-label': label, title: label, disabled, ...props })
       }
       return h('section', { className: 'tp-board', tabIndex: 0, 'aria-label': '课堂示教', onKeyDown: key,
         'data-fixed': !!fixed, 'data-motion': canPlay, 'data-mark': current.mark },
         box('tp-head', box('tp-source', h(Icon, { size: 17 }), '实测', !records.length && !stopped && !gaps.length && '已连接'),
-          fixed && icon('pin', '已固定'), stopped && icon('stop', '已停止接收'),
+          fixed && box('tp-row tp-fixed', icon('pin'), '已固定'), stopped && icon('stop', '已停止接收'),
+          row && frame.turn !== undefined && h('span', null, `第 ${frame.turn} 轮`),
           (gaps.length > 0 || (fixed && !row)) && box('tp-gap', icon('gap', gaps.join('、') || '记录缺失')),
-          button(box('tp-row', icon('stop'), '停止并清空'), stop, { className: 'tp-stop' })),
-        box('tp-banner', h('h2', { className: 'tp-row', 'aria-live': 'polite' }, icon(current.mark, current.label), current.title,
+          button(box('tp-row', icon('stop'), '停止并清空'), stop, { className: 'tp-stop' }),
+          box('tp-banner', h('h2', { className: 'tp-row', 'aria-live': 'polite' }, icon(current.mark, current.label), current.title,
           row?.call && ` #${row.call}`, row?.missingPendingResult && icon('gap', '缺少返回')),
           current.from && box('tp-route', roles[current.from], ' → ', roles.app),
-          row?.turn !== undefined && h('span', null, `第 ${row.turn} 轮`),
-          control('view', expanded ? '收起依据' : '展开依据', toggle, !row, { 'aria-expanded': expanded })),
-        h(Fade, { className: 'tp-scroll', area: viewport, vertical: true },
-          box('tp-main', h(Scene, { row, current, tick, past, inspect, content: view.version === 1 }), expanded && row && evidence(row, current, select, past))),
+          control('view', expanded ? '收起依据' : '展开依据', toggle, !row, { 'aria-expanded': expanded }))),
+        box('tp-main', h(Fade, { className: 'tp-scroll', area: viewport, vertical: true },
+          h(Scene, { row, current, tick, frame, inspect, content: view.version === 1 })), expanded && row && evidence(row, current, select, past)),
         box('tp-foot', h(Fade, { className: 'tp-strip' }, h('div', { className: 'tp-history' },
           (fixed ? past : records).map(item => {
             const { mark, title, label } = action(item)
@@ -717,54 +730,59 @@
 .tp-class .tp-boundary>div{justify-content:center;padding:.7em;flex:1}.tp-class .tp-unfiltered{color:#b45309}.tp-class .tp-filtered{background:#d1fae5;color:#065f46}
 .tp-class .tp-board{height:100%;display:flex;flex-direction:column;gap:.5em;padding:var(--pad);font-family:'HarmonyOS Sans SC','Source Han Sans SC','Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;color:#0f172a;background:#ebf1f8;--line:#cfd9e6;--accent:#1d4ed8;--tint:#e1ebff;--ink:#334155;--dsw-alias-bg-base:#fff;color-scheme:light;font-variant-numeric:tabular-nums}
 .tp-class [data-mark=request]{--ink:#1d4ed8}.tp-class [data-mark=ok]{--ink:#047857}.tp-class [data-mark=fail]{--ink:#b91c1c}
-.tp-class :is(.tp-head,.tp-banner,.tp-foot,.tp-evidence,.tp-node,.tp-scene){background:white;border:1px solid var(--line);border-radius:11px;box-shadow:0 2px 6px #0f172a0b,0 6px 15px #33415508}
-.tp-class :is(.tp-head,.tp-banner,.tp-foot){flex:none;padding:.5em;gap:.5em}
-.tp-class .tp-head{position:sticky;top:0;z-index:2}.tp-class .tp-source{background:#0f172a;color:white;font-size:.88em;font-weight:700;border-radius:6px;padding:.42em .6em}
-.tp-class .tp-head>svg{color:#b45309;fill:#fcd34d}.tp-class .tp-gap{color:#b91c1c}
+.tp-class :is(.tp-head,.tp-foot,.tp-evidence,.tp-node,.tp-scene){background:white;border:1px solid var(--line);border-radius:11px;box-shadow:0 2px 6px #0f172a0b,0 6px 15px #33415508}
+.tp-class :is(.tp-head,.tp-foot){flex:none;padding:.45em;gap:.45em}
+.tp-class .tp-head{border-top:4px solid var(--ink)}.tp-class .tp-source{background:#0f172a;color:white;font-size:.88em;font-weight:700;border-radius:6px;padding:.42em .6em}
+.tp-class .tp-fixed{color:#92400e;background:#fef3c7;padding:.3em .55em;border-radius:6px;font-size:.9em;font-weight:700;gap:.2em}.tp-class .tp-fixed svg{fill:#fcd34d}.tp-class .tp-gap{color:#b91c1c}
 .tp-class button.tp-stop{margin-inline-start:auto;background:#fff7f7;color:#991b1b;border-color:#dc9a9a;font-weight:600}
-.tp-class .tp-banner{border-top:4px solid var(--ink);color:var(--ink)}.tp-class .tp-banner h2{font-size:1.24em;gap:.3em;margin-right:auto}
-.tp-class .tp-banner>span{font-size:.9em}.tp-class .tp-board button[aria-expanded=true]{background:var(--tint);border-color:var(--accent)}
+.tp-class .tp-banner{flex:1 0 100%;color:var(--ink)}.tp-class .tp-banner h2{font-size:1.24em;gap:.3em;margin-right:auto}
+.tp-class .tp-head>span{font-size:.9em}.tp-class .tp-board button[aria-expanded=true]{background:var(--tint);border-color:var(--accent)}
 .tp-class .tp-fade{--direction:to right;--left:0px;--right:0px;mask-image:linear-gradient(var(--direction),transparent,#000 var(--left),#000 calc(100% - var(--right)),transparent);overscroll-behavior:contain}
-.tp-class .tp-before{--left:1.65em}.tp-class .tp-after{--right:1.9em}.tp-class .tp-scroll{--direction:to bottom;overflow:auto;flex:1;min-height:6em;container:cutaway / inline-size}
-.tp-class .tp-main{min-height:100%;display:grid;grid-template-rows:1fr;gap:.65em}
-.tp-class .tp-scene{position:relative;display:grid;align-content:center;grid-template-columns:1fr 2.2em 1fr;grid-template-areas:'user . model' '. . .' 'app app app' '. . wall' 'tool . space';grid-template-rows:auto minmax(3em,.5fr) auto minmax(3em,.5fr) auto;padding:.8em;background:radial-gradient(#cfd9e6 1px,transparent 1px) 0 0/19px 19px,#f8fafd}
-.tp-class .tp-node{--cap:#dce4ee;--fg:#0f172a;align-self:stretch;border-color:#afbed0;min-height:5.5em;text-align:center;padding-bottom:.42em}
-.tp-class .tp-node[data-role=user]{grid-area:user}.tp-class .tp-node[data-role=app]{grid-area:app;--cap:#0f172a;--fg:white;min-height:11.5em;border-color:#334155;box-shadow:0 6px 18px #0f172a1c}
-.tp-class .tp-node[data-role=model]{grid-area:model;--cap:#1e3a8a;--fg:white;background:#f4f7ff}
+.tp-class .tp-before{--left:1.65em}.tp-class .tp-after{--right:1.9em}.tp-class .tp-fade[data-vertical=true]{--direction:to bottom}
+.tp-class .tp-main{flex:1;min-height:10em;display:flex;flex-direction:column;gap:.55em}
+.tp-class .tp-scroll{flex:1;overflow:auto;container:cutaway / inline-size;overflow-anchor:none}
+.tp-class .tp-scene{min-height:100%;position:relative;display:grid;align-content:center;grid-template-columns:1fr 2.2em 1fr;grid-template-areas:'user . model' '. . .' 'app app app' '. . wall' 'tool . space';grid-template-rows:auto minmax(2.4em,1fr) auto minmax(2.6em,1fr) auto;padding:.72em;background:radial-gradient(#cfd9e6 1px,transparent 1px) 0 0/19px 19px,#f8fafd}
+.tp-class .tp-node{--cap:#dce4ee;--fg:#0f172a;align-self:stretch;border-color:#afbed0;min-height:4.5em;text-align:center;padding-bottom:.42em}
+.tp-class .tp-node[data-role=user]{grid-area:user}.tp-class .tp-node[data-role=app]{grid-area:app;--cap:#0f172a;--fg:white;border-color:#334155;box-shadow:0 6px 18px #0f172a1c}
+.tp-class .tp-node[data-role=model]{grid-area:model;--cap:#1e3a8a;--fg:white;background:#f4f7ff;display:flex;flex-direction:column}
+.tp-class .tp-node[data-role=model]>.tp-peek{margin:auto}.tp-class .tp-params{justify-content:center}
 .tp-class .tp-node[data-role=tool]{grid-area:tool;--cap:#115e59;--fg:white}.tp-class .tp-node[data-role=space]{grid-area:space;--cap:#334155;--fg:white}
-.tp-class .tp-cap{background:var(--cap);color:var(--fg);border-radius:9px 9px 0 0;padding:.52em .6em;margin-bottom:.5em;gap:.38em;justify-content:center;line-height:1.2}
+.tp-class .tp-cap{background:var(--cap);color:var(--fg);border-radius:9px 9px 0 0;padding:.4em .55em;margin-bottom:.32em;gap:.38em;justify-content:center;line-height:1.2}
 .tp-class .tp-node>:is(svg,.tp-row){margin:auto;justify-content:center;color:var(--ink);font-weight:700}
 .tp-class .tp-node[data-lit=true]{border-color:var(--ink);box-shadow:0 0 0 2px var(--ink),0 6px 16px #0f172a18}
-.tp-class .tp-scene[data-active=true] .tp-node[data-lit=false]{opacity:.73}
+.tp-class .tp-scene[data-active=true] .tp-node[data-lit=false]:not(:has(.tp-peek)){opacity:.75}
+.tp-class .tp-node:is([data-role=tool],[data-role=space]):not(:has(button,.tp-paper)){border-style:dashed;--cap:#e2e8f0;--fg:#475569}
 .tp-class .tp-barrier{grid-area:wall;display:grid;place-items:center;align-self:center;padding:.16em;background:repeating-linear-gradient(-45deg,#e1e7ef 0 7px,#f4f7fb 7px 14px);border:1px solid #afbed0;border-radius:6px}
 .tp-class .tp-barrier svg{padding:.1em;background:white;border-radius:3px}
 .tp-class .tp-file{display:flex;align-items:center;gap:.25em;font-size:.9em}
 .tp-class :where(.tp-history button,.tp-message,.tp-node[data-lit=false]){--ink:#334155}
-.tp-class .tp-slot{margin:.5em;background:#eef3f9;padding:.5em;border:1px solid #d5deeb;display:grid;gap:.32em;border-radius:8px;font-size:.92em}
-.tp-class .tp-slot>.tp-row span{margin-left:auto;background:white;border-radius:20px;padding:0 .6em}
+.tp-class .tp-slot{margin:0 .42em;background:#eef3f9;padding:.4em;border:1px solid #d5deeb;display:grid;gap:.42em;border-radius:8px;font-size:.92em}
+.tp-class .tp-events{gap:.36em}.tp-class .tp-counts{margin-inline-start:auto;font-size:.94em;column-gap:.75em}.tp-class .tp-counts strong{color:#047857}
+.tp-class .tp-params span{background:#e1ebff;border-radius:5px;padding:.12em .4em;white-space:normal;font-weight:500;font-size:.94em}
 .tp-class .tp-route{background:var(--tint);border-radius:2em;padding:.24em .75em;font-weight:650;font-size:.9em}
 .tp-class button.tp-peek{width:calc(100% - .65em);border:0;background:transparent;padding:.16em .38em;font-size:1.08em;font-weight:650}
-.tp-class .tp-peek .tp-excerpt{white-space:pre-wrap;line-height:1.45;max-height:4.35em;--direction:to bottom}
-.tp-class .tp-peek .tp-excerpt span,.tp-class .tp-quote{overflow-wrap:anywhere;max-width:100%}
-.tp-class .tp-message-body,.tp-class .tp-request-body,.tp-class .tp-parts{display:grid;gap:.22em;text-align:start;width:100%}
+.tp-class .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.45;max-height:9lh;text-wrap:pretty}
+.tp-class .tp-excerpt[data-vertical=true] span,.tp-class .tp-quote{overflow-wrap:anywhere;max-width:100%}
+.tp-class .tp-node[data-role=model] .tp-excerpt{text-align:center;font-size:1.1em;color:#193d83}
+.tp-class .tp-request-body,.tp-class .tp-parts{display:grid;gap:.3em;text-align:start;width:100%}
+.tp-class button.tp-result{font-size:1.08em;font-weight:700;color:var(--ink);border-inline-start:4px solid currentColor}
+.tp-class .tp-parts summary{cursor:pointer;padding:.4em .6em;background:#f1f5f9;color:#475569}
+.tp-class .tp-part button{padding:.1em .4em;margin-inline-start:auto}.tp-class .tp-part>.tp-row>span+span{color:#475569;font-size:.9em}
 .tp-class button.tp-request-card{background:#e1ebff;border:1px solid #8daeed;color:#193d83;text-align:start;font-size:1em}
 .tp-class .tp-part{padding:.5em;border-left:3px solid #94a3b8;background:#f1f5f9}.tp-class .tp-part[data-change=新增]{border-color:#047857;background:#ecfdf5;color:#065f46}
 .tp-class .tp-part[data-change=移除]{border-color:#be123c;background:#fff1f2;color:#881337}.tp-class .tp-part[data-change=变化]{border-color:#a16207;background:#fffbeb}
 .tp-class .tp-paper{margin:.4em;background:#f8fafc;border:1px solid var(--line);border-radius:4px;padding:.4em}
-.tp-class .tp-empty{border:1px dashed #afbed0;border-radius:4px;min-height:2em}
-.tp-class .tp-tail,.tp-class .tp-cut{display:block;height:.9em;background:repeating-linear-gradient(#8698ad 0 2px,transparent 2px 5px);mask-image:linear-gradient(transparent,#000)}
-.tp-class .tp-cut{width:7em;max-width:100%;mask-image:linear-gradient(to right,#000,transparent)}
+.tp-class .tp-cut{display:inline-block;width:2.8em;height:.65em;margin-inline-start:.35em;background:repeating-linear-gradient(-55deg,currentColor 0 1px,transparent 1px 4px);mask-image:linear-gradient(to right,#000,transparent)}
 .tp-class button.tp-message{display:grid;padding:.32em .45em;gap:.18em;font-size:1em;color:var(--ink);border-radius:6px}
 .tp-class button.tp-message[aria-current=true]{border-color:var(--ink);font-weight:700}
 .tp-class .tp-context{padding:.32em .45em;border-radius:6px;border:1px dashed #afbed0;color:#475569}
 .tp-class .tp-context>.tp-row{gap:.22em}.tp-class .tp-delta{display:flex;align-items:center;white-space:nowrap}
 .tp-class .tp-context[data-added=true]{background:#dcfce7;color:var(--ink);border:1px solid currentColor;font-weight:700}
-.tp-class .tp-fragment{min-width:0;max-width:100%;display:grid;grid-template-columns:minmax(0,1fr);gap:.14em;text-align:left}
-.tp-class .tp-fragment:before,.tp-class .tp-fragment:after{content:'';height:.48em;background:repeating-linear-gradient(currentColor 0 1px,transparent 1px 3px);opacity:.58;mask-image:linear-gradient(transparent,#000)}
-.tp-class .tp-fragment:after{transform:scaleY(-1)}
+.tp-class .tp-fragment{display:grid;grid-template-columns:minmax(0,1fr);text-align:left;padding:.24em .35em;border-block:1px solid color-mix(in srgb,currentColor 18%,transparent)}
 .tp-class .tp-excerpt{white-space:nowrap;overflow:hidden;text-align:left}.tp-class .tp-excerpt span{display:inline-block}
-.tp-class .tp-evidence{display:flex;flex-direction:column;align-items:start;gap:.8em;padding:1em;border-top:4px solid var(--ink)}
-.tp-class .tp-quote{font-size:1.12em;background:#ecfdf5;white-space:pre-wrap;padding:.6em;border-left:3px solid var(--ink);max-width:100%}
+.tp-class .tp-evidence{flex:none;overflow:auto;max-height:42%;border-top:4px solid var(--ink)}
+.tp-class .tp-evidence aside{display:grid;gap:.38em;padding:.5em .65em}.tp-class .tp-evidence aside>.tp-row button{padding:.22em .45em}
+.tp-class .tp-evidence .tp-fragment{padding:.25em 0 0;border:0}.tp-class .tp-quote{font-size:1.06em;white-space:pre-wrap;padding:.24em .45em;border-left:3px solid currentColor}
 .tp-class .tp-foot{display:grid}.tp-class .tp-foot>.tp-row{justify-content:center;gap:.35em}.tp-class .tp-foot>.tp-row button:last-child{margin-left:auto}
 .tp-class .tp-strip{position:relative;overflow-x:auto;scrollbar-width:thin}.tp-class .tp-history{display:flex;gap:.48em;width:max-content;min-width:100%;min-height:2.5em;padding:3px 2px 5px;background:linear-gradient(var(--line),var(--line)) center/100% 2px no-repeat}
 .tp-class .tp-history button{color:var(--ink);flex:none}.tp-class .tp-history button[aria-pressed=true]{font-weight:700;border-color:var(--ink);background:#f8fafd;box-shadow:0 0 0 1px var(--ink)}
@@ -774,13 +792,25 @@
 .tp-class .tp-lit{stroke:var(--ink);stroke-width:2.6}.tp-class .tp-tip{stroke-linejoin:round}.tp-class .tp-packet{offset-distance:100%;fill:var(--ink);stroke:white;stroke-width:1.7}
 .tp-class [data-mark=request] .tp-lit .tp-rail{stroke-dasharray:6 6}.tp-class [data-mark=request] .tp-packet{fill:white;stroke:var(--ink);stroke-width:3}
 .tp-class [data-mark=fail] .tp-packet{offset-distance:29%}.tp-class .tp-arrive{stroke-width:1.6}
-@container cutaway (min-width:610px){
- .tp-class .tp-scene{grid-template-columns:1fr 3em 2fr 3em 1fr 1.3em 1fr;grid-template-rows:1fr 3em 1fr;grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
+@container cutaway (max-width:520px){
+ .tp-class .tp-scene{grid-template-columns:1fr 1.8em .28fr 1.8em 1fr;grid-template-areas:'user user user . model' '. . . . .' 'app app app app app' '. . wall wall wall' 'tool . space space space';padding:.45em;grid-template-rows:auto minmax(2em,1fr) auto minmax(2.1em,1fr) auto}
+ .tp-class button.tp-peek{font-size:1em;padding:.1em;width:calc(100% - .45em)}.tp-class .tp-cap{font-size:.95em;padding:.28em;gap:.25em}
+ .tp-class .tp-slot{margin:0 .25em;padding:.25em}.tp-class .tp-message,.tp-class button.tp-request-card{padding:.25em .35em}
+}
+@container cutaway (min-width:1100px){
+ .tp-class .tp-scene{grid-template-columns:1.6fr 2.4em 2fr 2.4em 1fr 1.3em 1.45fr;grid-template-rows:1fr 3em 1fr;grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
  .tp-class .tp-node:is([data-role=user],[data-role=app]){align-self:center}.tp-class .tp-node[data-role=model]{align-self:end;min-height:7em}
  .tp-class .tp-node:is([data-role=tool],[data-role=space]){align-self:start;min-height:8.5em}.tp-class .tp-cap{padding-inline:.2em;gap:.22em;font-size:.94em}
 }
-@container cutaway (min-width:940px){.tp-class .tp-main:has(.tp-evidence){grid-template-columns:2.45fr 1fr}.tp-class .tp-evidence{align-self:center}}
-@container teaching (min-width:740px){.tp-class .tp-foot{grid-template-columns:1fr auto}.tp-class[data-large=true] :is(.tp-board,.tp-setup){font-size:clamp(19px,1.85cqi,26px)}}
+@container teaching (max-width:1039px){
+ .tp-class .tp-main:has(.tp-evidence) .tp-slot{font-size:.86em;gap:.25em;padding:.25em}
+}
+@container teaching (min-width:1040px){.tp-class .tp-main{flex-direction:row}.tp-class .tp-evidence{width:37%;max-height:none;font-size:.9em}}
+@container teaching (min-width:560px){.tp-class .tp-foot{grid-template-columns:1fr auto}}
+@container teaching (min-width:740px){
+ .tp-class .tp-banner{flex:1 1 auto;padding-inline-start:.7em;border-left:1px solid var(--line)}.tp-class button.tp-stop{order:1}
+ .tp-class[data-large=true] :is(.tp-board,.tp-setup){font-size:clamp(19px,1.6cqi,24px)}
+}
 @media (prefers-reduced-motion:no-preference){
  .tp-class [data-motion=true] .tp-packet{animation:tp-travel .65s cubic-bezier(.3,0,.2,1)}
  .tp-class [data-motion=true] .tp-origin{animation:tp-ring .45s ease-out}

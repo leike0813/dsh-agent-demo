@@ -36,6 +36,17 @@ async function capture(page, name) {
   console.log('示教区截图：', name)
 }
 
+// A match in the DOM can still be behind the excerpt mask or outside its own pane.
+async function readable(items) {
+  const checks = await items.evaluateAll(nodes => nodes.map(el => {
+    const box = el.getBoundingClientRect(), pane = el.closest('.tp-scroll,.tp-evidence').getBoundingClientRect()
+    return box.width > 0 && box.height > 0 && box.top >= pane.top - 1 && box.bottom <= pane.bottom + 1 &&
+      box.left >= pane.left - 1 && box.right <= pane.right + 1 && el.scrollHeight <= el.clientHeight + 1 &&
+      el.scrollWidth <= el.clientWidth + 1 && !el.classList.contains('tp-after')
+  }))
+  assert.ok(checks.length && checks.every(Boolean), '摘录或角色被裁切')
+}
+
 async function open(page) {
   await dock(page).click()
   await setup(page).waitFor()
@@ -86,8 +97,8 @@ async function dimensions(page, expected = []) {
         return box.width > 0 && box.height > 0 && box.top >= view.top && box.bottom <= view.bottom &&
           el.classList.contains('tp-after') === (el.scrollHeight - el.clientHeight > 1)
       }), undefined, { timeout: 3000 })
-      if (target === 370) assert.ok(await excerpts.first().evaluate(el => el.classList.contains('tp-after')))
       await capture(page, `question-${size[0]}`)
+      await readable(excerpts)
     }
   }
 }
@@ -135,8 +146,10 @@ async function questions(page, step) {
       await user.click()
       assert.equal(await page.locator('.tp-evidence .tp-quote').textContent(), prompt)
       await capture(page, 'question-expanded')
+      assert.equal(await answer.count(), 0) // Fixed at the question, before the reply.
+      await readable(page.locator('.tp-evidence .tp-quote'))
       await button(page, '返回最新').click()
-      if (shots) await page.setViewportSize({ width: 1920, height: 1080 })
+      await page.setViewportSize({ width: 1920, height: 1080 })
     }
     await page.locator('.tp-request-card').click()
     await parts.waitFor()
@@ -148,12 +161,26 @@ async function questions(page, step) {
     assert.deepEqual(await parts.locator('[data-change=新增] .tp-quote').allTextContents(), i ? seen.slice(-2) : [])
     assert.equal(changes, i ? 2 : 0)
     assert.ok(!(await board(page).textContent()).includes('sample.csv'))
-    if (shots && i === 1) {
+    if (i === 1) {
       await button(page, '全屏').click()
       await page.locator('.tp-class[data-large=true]').waitFor()
       await capture(page, 'comparison-open')
-      await parts.locator('[data-change=新增] .tp-quote').last().scrollIntoViewIfNeeded()
+      const roles = page.locator('.tp-scene .tp-node')
+      assert.equal(await roles.count(), 5)
+      await readable(roles)
+      const additions = parts.locator('[data-change=新增] .tp-quote')
+      await readable(additions)
+      const group = parts.locator('details').filter({ hasText: '工具定义' }).last()
+      if (await group.count()) {
+        await group.locator('summary').click()
+        await additions.first().evaluate(el => {
+          const pane = el.closest('.tp-evidence')
+          pane.scrollTop += el.getBoundingClientRect().top - pane.getBoundingClientRect().top - 120
+        })
+      }
       await capture(page, 'comparison-detail')
+      await readable(roles)
+      await readable(additions)
       await button(page, '退出全屏').click()
     }
     seen.push(excerpt)
@@ -201,6 +228,7 @@ async function materials(page, step) {
     assert.ok((await space.innerText()).includes(outcome))
     if (i) assert.ok(!(await space.innerText()).includes(sample))
     assert.ok((await page.locator('[data-role=model] .tp-peek').textContent()).trim())
+    await readable(space.locator('.tp-peek'))
     if (shots) {
       await capture(page, i ? 'missing-answer' : 'reading-answer')
       if (!i) {
@@ -210,8 +238,11 @@ async function materials(page, step) {
       }
       await history.locator(i ? '[data-mark=fail]' : '[data-mark=ok]').click()
       await capture(page, i ? 'missing-result' : 'reading-result')
+      await readable(space.locator('.tp-peek'))
+      if (!i) await readable(page.locator('.tp-result .tp-excerpt, [data-role=space] .tp-excerpt'))
       await button(page, '展开依据').click()
       await capture(page, i ? 'missing-detail' : 'reading-detail')
+      await readable(page.locator('.tp-scene .tp-cap'))
       await button(page, '返回最新').click()
     }
     await page.locator('.tp-request-card').click()
