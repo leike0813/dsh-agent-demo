@@ -56,6 +56,7 @@ test('专用授权只接受本机已审范围，不继承旧许可，预占不�
   const content = { version: 1, dialogue: false, context: false, materials: [{ alias, lines: [3] }] }
   const input = { sessionId: session.id, content }
   for (const change of [{ version: 2 }, { path: file }, { materials: [] }, { dialogue: 1 },
+    { verifiedAdditions: true }, { context: true, verifiedAdditions: 1 },
     { materials: [{ alias, lines: [3, 4] }] }, { materials: [{ alias, lines: [3], file }] },
     { materials: [{ alias: file, lines: [3] }] }, { materials: [{ alias, lines: [3, 3] }] }]) {
     assert.equal((await send('prepare', { ...input, content: { ...content, ...change } })).ok, false)
@@ -75,7 +76,7 @@ test('专用授权只接受本机已审范围，不继承旧许可，预占不�
 
 test('授权后才挂请求观察；只读组成不取正文，旧代回调不能恢复引用', async t => {
   const { ctx, session, send, listeners, emit } = mount(t)
-  const content = { version: 1, dialogue: false, context: true, materials: [] }
+  const content = { version: 1, dialogue: false, context: true, materials: [], verifiedAdditions: true }
   const prepare = () => send('prepare', { sessionId: session.id, content })
   assert.equal((await send('start', (await prepare()).value)).ok, false)
   assert.equal(listeners.size, 0)
@@ -92,9 +93,18 @@ test('授权后才挂请求观察；只读组成不取正文，旧代回调不�
   const data = { role: 'user', source: { kind: 'user' }, get content() { reads++; return [] } }
   emit({ seq: 7, type: 'user/message', data })
   const stream = listeners.get('llm/stream')
-  assert.equal(stream({ signal, sessionId: session.id, messages: [data] }, next), signal)
+  const old = { role: 'user', get content() { reads++; return [] } }
+  assert.equal(stream({ signal, sessionId: session.id, messages: [old, data] }, next), signal)
+  const reply = { role: 'assistant', get content() { reads++; return [] } }
+  emit({ seq: 8, type: 'assistant/message', data: { ...position, message: reply } })
+  emit({ seq: 9, type: 'step/end', data: position })
+  const second = { turn: 1, step: 2 }
+  emit({ seq: 10, type: 'step/start', data: second })
+  listeners.get('agent/request')({ ...second, agent: { session }, signal }, next)
+  assert.equal(stream({ signal, sessionId: session.id, messages: [old, data, reply] }, next), signal)
   const { view } = (await send('watch', { ...key, revision: start.value.revision })).value
-  assert.equal(view.requests[0].parts[0].seq, 7)
+  assert.equal(view.requests[0].parts[1].seq, 7)
+  assert.deepEqual(view.requests[1].verified, { from: 1, added: [view.requests[1].parts[2].id] })
   assert.deepEqual(view.fragments, [])
   await send('stop', key)
   assert.equal(listeners.size, 0)

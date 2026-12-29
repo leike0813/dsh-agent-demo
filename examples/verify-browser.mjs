@@ -67,7 +67,7 @@ async function authorize(page, materials = '') {
   assert.equal(await page.locator('.tp-history button').count(), 0)
 }
 
-async function dimensions(page, expected = []) {
+async function dimensions(page, expected = [], inspectSize) {
   const panel = page.locator('.tp-class')
   for (const [width, height, target] of [[1920,1080,980], [1280,720,610], [1280,720,370]]) {
     await page.setViewportSize({ width, height })
@@ -89,6 +89,7 @@ async function dimensions(page, expected = []) {
     const size = await panel.evaluate(el => [el.clientWidth, el.scrollWidth, el.querySelectorAll('.tp-peek').length])
     console.log(`${width}×${height}：栏宽、内容宽、角色摘录数`, ...size)
     assert.ok(Math.abs(size[0] - target) < 60 && size[1] <= size[0] + 1)
+    if (inspectSize) await inspectSize(size[0])
     if (expected.length) {
       const excerpts = panel.locator('.tp-peek .tp-excerpt')
       assert.deepEqual(await excerpts.allTextContents(), expected)
@@ -207,6 +208,84 @@ async function questions(page, step) {
   console.log('通过：原生取消，右栏无成功残留')
 }
 
+async function resumedQuestions(page, step) {
+  const panel = board(page), history = panel.locator('.tp-history'), card = panel.locator('.tp-request-card')
+  const parts = panel.locator('.tp-parts'), additions = parts.locator('[data-change=新增]')
+  const answer = panel.locator('[data-role=model] .tp-peek')
+  const ask = async (text, index = 0) => {
+    await send(page, text)
+    await history.getByText('轮次结束', { exact: true }).nth(index).waitFor({ timeout: 60000 })
+    assert.equal(await history.locator('[data-mark=request]').count(), 0)
+    assert.equal((await panel.locator('[data-role=user] .tp-peek').textContent()).trim(), text)
+    const reply = await answer.textContent()
+    assert.ok(reply.trim())
+    return reply
+  }
+  step('建立一轮虚构历史，折叠后重新授权')
+  const seed = '不使用工具，算出 91 加 6，仅答数字。'
+  await ask(seed)
+  await button(page, '收起右侧边栏').click()
+  await open(page)
+  await authorize(page)
+  step('新授权首次组装，无旧题正文和新增标记')
+  const first = `不使用工具。${randomInt(11, 40)} 米加 7 米是多少米？仅答数值和单位。`
+  const prior = await ask(first)
+  await card.click()
+  await parts.waitFor()
+  const firstPartial = (await parts.innerText()).includes('未关联')
+  assert.deepEqual(await parts.locator('.tp-quote').allTextContents(), [first])
+  assert.equal(await additions.count(), 0)
+  assert.equal(await panel.locator('.tp-counts').count(), 0)
+  await capture(page, 'resume-first')
+  await button(page, '返回最新').click()
+  step('核实局部对照仅有上次回答和新问题')
+  const second = '按刚才的长度，往返多少米？不使用工具，仅答数值和单位。'
+  const latest = await ask(second, 1)
+  assert.ok(!(await panel.innerText()).includes(seed))
+  await card.locator('.tp-counts').waitFor()
+  await capture(page, 'resume-latest')
+  await card.click()
+  await additions.first().waitFor()
+  assert.equal(await panel.getAttribute('data-fixed'), 'true')
+  assert.equal(await answer.count(), 0)
+  assert.deepEqual(await parts.locator('.tp-quote').allTextContents(), [first, prior, second])
+  assert.deepEqual(await additions.locator('.tp-quote').allTextContents(), [prior, second])
+  assert.equal(await parts.locator('.tp-part:not([data-change=""])').count(), 2)
+  assert.ok(firstPartial || (await parts.innerText()).includes('未关联'), '两次均完整，缺少局部对照样本')
+  for (const row of [card, panel.locator('.tp-evidence')]) {
+    const summary = await row.locator('.tp-counts').innerText()
+    assert.ok(summary.includes('局部') && summary.includes('2') && !/沿用|移除|变化/.test(summary))
+  }
+  step('三档栏宽：逐项核对新增摘录，必要时只滚动依据')
+  await dimensions(page, [], async width => {
+    const quotes = additions.locator('.tp-quote')
+    for (let i = 0; i < 2; i++) {
+      const quote = quotes.nth(i)
+      const moved = await quote.evaluate(el => {
+        const pane = el.closest('.tp-evidence'), box = pane.getBoundingClientRect(), r = el.getBoundingClientRect()
+        if (r.top >= box.top + 10 && r.bottom <= box.bottom - 12) return false
+        pane.scrollTop += el.closest('.tp-part').getBoundingClientRect().top - box.top - 14
+        return true
+      })
+      if (!i || moved) await capture(page, `resume-${width}-${i + 1}`)
+      await readable(quote)
+    }
+  })
+  step('跳转前次组装与交接、返回最新、撤权清空')
+  await button(panel, '对照请求 1').click()
+  assert.deepEqual(await parts.locator('.tp-quote').allTextContents(), [first])
+  await button(page, '返回最新').click()
+  await card.click()
+  await additions.first().getByRole('button').click()
+  assert.equal(await panel.locator('.tp-evidence .tp-quote').textContent(), prior)
+  await button(page, '返回最新').click()
+  assert.equal(await answer.textContent(), latest)
+  await button(page, '停止并清空').click()
+  await setup(page).waitFor()
+  assert.equal(await panel.count(), 0)
+  console.log('通过：重新授权首个请求无标记，下一请求仅核实两条新增，已清屏')
+}
+
 async function materials(page, step) {
   const history = page.locator('.tp-history'), space = page.locator('.tp-node[data-role=space]')
   for (const [i, file] of ['test-beam.txt', 'missing-beam.txt'].entries()) {
@@ -280,6 +359,7 @@ async function run(entry, origin, signal) {
       await open(page)
       await authorize(page, mode === 'live' && !files ? '' : '实验记录：2\n缺失记录：2')
       if (files) return await materials(page, step)
+      if (resume) return await resumedQuestions(page, step)
       if (mode === 'live') return await questions(page, step)
       await button(page, '停止并清空').click()
       await setup(page).waitFor()
@@ -341,10 +421,11 @@ async function run(entry, origin, signal) {
 }
 
 const files = process.argv[2] === '--live-materials'
-const mode = files || process.argv[2] === '--live' ? 'live' : process.argv[2] === '--preflight' ? 'preflight' : 'offline'
+const resume = process.argv[2] === '--live-resume'
+const mode = files || resume || process.argv[2] === '--live' ? 'live' : process.argv[2] === '--preflight' ? 'preflight' : 'offline'
 const visual = mode === 'live' && process.argv[3] === '--screenshots'
 assert.ok(process.argv.length === (visual ? 4 : mode === 'offline' ? 2 : 3) && !process.env.DEBUG && !process.env.PWDEBUG && !process.env.NODE_DEBUG,
-  '请关闭调试输出；用法：node examples/verify-browser.mjs [--preflight | (--live | --live-materials) [--screenshots]]')
+  '请关闭调试输出；用法：node examples/verify-browser.mjs [--preflight | (--live | --live-materials | --live-resume) [--screenshots]]')
 if (mode === 'live') assert.ok(process.env.OPENDESIGN_API_KEY?.trim(), '需要已获准的 OPENDESIGN_API_KEY 环境变量')
 const shots = visual && mkdtempSync(files ? 'visual-materials-' : 'visual-dialogue-')
 if (shots) console.log('本次示教区截图目录：', shots)

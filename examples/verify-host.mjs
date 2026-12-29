@@ -67,7 +67,7 @@ function launch(loop = false) {
       throw Error(`隔离 Host 未通过：${location ?? '请检查 Desktop 安装和版本'}`)
     }
     if (trial) assert.ok(report)
-    else if (loop) console.log('隔离 Agent 循环通过：本地适配器、双会话、同文续问、辅助请求、重试、异常、取消及观察开关对照。')
+    else if (loop) console.log('隔离 Agent 循环通过：本地适配器、双会话、同文续问、重新授权后局部新增、辅助请求、重试、异常、取消及观察开关对照。')
     else console.log('DSH', manifest.engines.dsh, '隔离 Host 通过（真实会话、合成事件、进程内传输替身）：注册 RPC、等待、隔离、请求与返回、撤权和重载。')
   } finally {
     // Only named artifacts under our fresh directory. Unexpected files prevent removal.
@@ -157,6 +157,7 @@ async function checkLoop(ctx, load) {
   const agentOptions = { provider: 'local-test', model: 'fixture' }
   const question = () => createUserMessage({ source: { kind: 'user-rpc' }, content: [{ type: 'text', text: '六加三等于几？' }] })
   async function run(setting) {
+    const resume = setting === 'resume', runtime = resume || setting === 'runtime'
     const stack = new AsyncDisposableStack()
     const inputs = [], ends = [], replies = [], frames = [], observations = []
     let operation, retry, faults = 0, binding
@@ -188,11 +189,13 @@ async function checkLoop(ctx, load) {
     }
     let a
     try {
-      if (setting === 'runtime') stack.defer(ctx.systemPrompt.context({ name: 'local-check', order: 1, text: 'PRIVATE', required: true }))
+      if (runtime) stack.defer(ctx.systemPrompt.context({ name: 'local-check', order: 1, text: 'PRIVATE', required: true }))
       stack.defer(ctx.llm.registerAdapter([agentOptions.provider], new Local()))
       a = await create()
       const b = await create(), owner = a.session, known = new WeakMap()
       let position
+      const oldEnvironment = new WeakSet()
+      let oldEnvironmentIndex = -1
       stack.defer(ctx.on('session/event', (session, { type, data, seq }) => {
         if (session !== owner) return
         if (type === 'step/start') position = data
@@ -215,16 +218,32 @@ async function checkLoop(ctx, load) {
               !binding || binding !== options.signal) return
           binding = undefined
           if (setting === 'fault') throw Error('observation')
+          if (resume && operation === 'history') {
+            for (const m of options.messages) if (m.role === 'user' && m.source?.kind !== 'user-rpc') oldEnvironment.add(m)
+          }
+          if (resume && operation === 'second') oldEnvironmentIndex = options.messages.findIndex(m => oldEnvironment.has(m))
           observations.push(options.messages.filter(m => m.role === 'user' && m.source?.kind === 'user-rpc' || m.role === 'assistant').map(m => known.get(m)))
         }, failed)))
       }
       const listeners = () => ['agent/request', 'llm/stream'].map(name => ctx.events.dispatch('waterfall', [name]).length)
       const initial = listeners()
       let lease, revision
-      if (setting === 'on' || setting === 'runtime') {
-        const input = { sessionId: owner.id, content }
+      const permission = resume ? { ...content, verifiedAdditions: true } : content
+      if (setting === 'on' || runtime) {
+        const input = { sessionId: owner.id, content: permission }
         await send('prepare', { ...input, allowApprovedLine: false }, 'teaching/closed')
         await send('prepare', { ...input, content: { ...content, version: 2 } }, 'teaching/closed')
+        if (resume) {
+          const old = await send('prepare', input)
+          const initialState = await send('start', old)
+          operation = 'history'
+          a.followup(question())
+          await a.whenIdle()
+          const before = await send('watch', { ...old, revision: initialState.revision })
+          assert.ok(before.view.requests[0].parts.some(p => p.source === '运行上下文'))
+          await send('stop', old)
+          assert.deepEqual(listeners(), initial)
+        }
         lease = await send('prepare', input)
         assert.deepEqual(listeners(), initial)
         const state = await send('start', lease)
@@ -250,20 +269,33 @@ async function checkLoop(ctx, load) {
             1 + ['容量已满', '观测中断', '调用冲突', '记录不完整'].indexOf(gaps[0]), Number(state.view.stopped))
           assert.deepEqual(gaps, [])
           assert.equal(requests.length, { first: 1, second: 2, retry: 4 }[operation])
-          await validate(state.view, content)
+          await validate(state.view, permission)
           const current = focus(timeline(state.view))
           assert.equal(current.prompt.text, '六加三等于几？')
           if (operation !== 'retry') assert.equal(current.answer.text, '9')
+          if (resume) {
+            assert.ok(requests[0].parts.some(p => p.source === '未关联' && p.role === 'user'))
+            assert.equal(requests[0].verified, undefined)
+            assert.ok(requests.every(r => !r.delta))
+            assert.doesNotMatch(JSON.stringify(state.view), /PRIVATE/)
+            if (operation === 'first') assert.equal(fragments.length, 2)
+          }
           if (operation === 'second') {
             const environment = requests[1].parts.filter(p => p.source === '运行上下文')
-            assert.equal(environment.length > 0, setting === 'runtime')
+            if (resume) {
+              assert.ok(oldEnvironmentIndex >= 0)
+              assert.deepEqual(requests[1].parts[oldEnvironmentIndex], { role: 'user', source: '未关联' })
+            } else assert.equal(environment.length > 0, runtime)
             assert.ok(environment.every(p => p.fragmentId === undefined && p.seq === undefined))
             assert.deepEqual(fragments.map(f => f.text), ['六加三等于几？', '9', '六加三等于几？', '9'])
-            assert.deepEqual(requests[1].parts.filter(p => p.fragmentId !== undefined).map(p => p.fragmentId), observations[1])
-            assert.equal(requests[1].delta?.added.length, 2)
+            const refs = requests[1].parts.filter(p => p.fragmentId !== undefined)
+            assert.deepEqual(refs.map(p => p.fragmentId), resume ? observations[2].slice(2) : observations[1])
+            if (resume) assert.deepEqual(requests[1].verified, { from: 1, added: refs.slice(1).map(p => p.id) })
+            else assert.equal(requests[1].delta?.added.length, 2)
           }
           if (operation === 'retry') {
             assert.equal(requests.at(-1).delta, undefined)
+            assert.equal(requests.at(-1).verified, undefined)
             assert.ok(replies.at(-1).some(block => block.text === mixed))
             assert.ok(current.answer.partial && current.answer.text.includes('32.6 MPa') && current.answer.text.includes('12.4%'))
             assert.doesNotMatch(current.answer.text, /Demo|PRIVATE|\.csv/)
@@ -275,9 +307,10 @@ async function checkLoop(ctx, load) {
         assert.deepEqual(listeners(), initial)
         await send('watch', { ...lease, revision }, 'teaching/closed')
       }
-      assert.deepEqual(ends, ['completed', 'completed', 'completed', 'error', 'aborted'])
-      assert.equal(inputs.length, 8)
-      assert.equal(replies.length, 3)
+      const history = Number(resume)
+      assert.deepEqual(ends, [...Array(3 + history).fill('completed'), 'error', 'aborted'])
+      assert.equal(inputs.length, 8 + history)
+      assert.equal(replies.length, 3 + history)
       assert.equal(faults, setting === 'fault' ? 6 : 0)
       if (setting === 'on') {
         assert.equal(observations.length, 6)
@@ -293,6 +326,7 @@ async function checkLoop(ctx, load) {
   const baseline = await run('off')
   for (const setting of ['on', 'fault']) assert.deepEqual(await run(setting), baseline)
   await run('runtime')
+  await run('resume')
 }
 
 async function verify() {

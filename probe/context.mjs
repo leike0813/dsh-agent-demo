@@ -27,21 +27,30 @@ function compare(previous, parts) {
 
 export function context(session, gap) {
   const messages = new WeakMap(), seen = new WeakSet(), tools = new Map(), requests = [], results = []
-  let position, binding, previous, lastSeq, nextId = 0, turn, interrupted = false
+  let position, binding, previous, lastSeq, nextId = 0, turn, expectedStep, interrupted = false
   function event({ type, data, seq }) {
     const boundary = ['turn/start', 'step/start', 'step/end', 'turn/end'].includes(type)
     if (boundary && (binding || position && !position.attempts)) previous = undefined
     if (type === 'request/header' && (data.startsSeries || ['series', 'resume'].includes(data.reason))) previous = undefined
     if (type === 'turn/start') {
-      if (turn !== undefined && data.turn !== turn + 1) previous = undefined
+      if (previous && data.turn !== previous.item.turn + 1) previous = undefined
       turn = data.turn
+      expectedStep = 1
+      interrupted = false
     }
     if (type === 'step/start') {
       binding = undefined
       position = index(data.turn) && data.turn === turn && index(data.step) ? { turn, step: data.step, attempts: 0 } : undefined
+      if (!position || data.step !== expectedStep) {
+        previous = undefined
+        interrupted = true
+      }
+      expectedStep = position ? position.step + 1 : undefined
     }
+    if (type === 'turn/end') turn = expectedStep = undefined
     if (type === 'step/end' || type === 'turn/end' || type === 'turn/start') position = binding = undefined
-    if (type === 'turn/end' && data.reason?.kind !== 'completed' || type.startsWith('compaction/') ||
+    if (type === 'turn/end' && data.reason?.kind !== 'completed' || type === 'assistant/message' && data.interrupted ||
+        type.startsWith('compaction/') ||
         ['session/end-seed', 'llm/retry', 'llm/retry-started', 'assistant/attempt'].includes(type)) {
       previous = undefined
       interrupted = true
@@ -96,10 +105,14 @@ export function context(session, gap) {
       return true
     }
     const { turn, step, attempts } = position
-    const parts = [], ids = new Set()
-    let complete = attempts === 1 && !interrupted
+    const parts = [], ids = new Set(), references = new WeakSet(), added = []
+    const prior = previous?.item
+    let trusted = attempts === 1 && !interrupted, complete = trusted
     interrupted = false
     for (const message of list) {
+      // Remember even unlinked identities: a later event can identify an old object.
+      if (message && typeof message === 'object') references.add(message)
+      else trusted = false
       const known = messages.get(message)
       if (!known) {
         complete = false
@@ -114,7 +127,10 @@ export function context(session, gap) {
         role === 'tool' ? '工具返回' : role === 'user' && !prompt ? '运行上下文' :
           prompt && known.turn === turn && known.step === step ? '当前提问' : '历史消息'
       const part = { id, role, source }
-      if (prompt || role === 'assistant' || role === 'tool') part.seq = seq
+      if (prompt || role === 'assistant' || role === 'tool') {
+        part.seq = seq
+        if (prior && seq > prior.after && seq <= lastSeq && !previous.references.has(message)) added.push(id)
+      }
       parts.push(part)
     }
     for (const tool of definitions) {
@@ -132,11 +148,13 @@ export function context(session, gap) {
       parts.push(part)
     }
     const item = { id: requests.length + 1, turn, step, after: lastSeq, parts, coverage: complete ? '完整' : '局部' }
-    if (complete && previous) {
-      item.delta = compare(previous, parts)
-      item.delta.omitted = results.filter(r => r.seq > previous.after && !ids.has(r.id)).map(r => r.seq)
+    if (trusted && prior) {
+      if (complete && prior.coverage === '完整') {
+        item.delta = compare(prior, parts)
+        item.delta.omitted = results.filter(r => r.seq > prior.after && !ids.has(r.id)).map(r => r.seq)
+      } else if (added.length) item.verified = { from: prior.id, added }
     }
-    previous = complete ? item : undefined
+    previous = trusted ? { item, references } : undefined
     requests.push(item)
     return true
   }

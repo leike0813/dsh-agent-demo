@@ -93,8 +93,8 @@
     }
     let previous, ids = new Set()
     for (const [i, request] of view.requests.entries()) {
-      const { id, turn, step, after, coverage, parts, delta } = request
-      if (!only(request, 'id', 'turn', 'step', 'after', 'coverage', 'parts', 'delta') || id !== i + 1 ||
+      const { id, turn, step, after, coverage, parts, delta, verified } = request
+      if (!only(request, 'id', 'turn', 'step', 'after', 'coverage', 'parts', 'delta', 'verified') || id !== i + 1 ||
           !index(turn) || !index(step) || !records.has(after) || after < previous?.after || !['完整', '局部'].includes(coverage) ||
           !Array.isArray(parts) || parts.length > 128) throw Error()
       const prior = ids
@@ -119,6 +119,24 @@
         } else if (p.fragmentId !== undefined) throw Error()
         if ((p.name !== undefined || p.fields !== undefined) && (p.role !== 'definition' || p.name !== 'read' ||
             !Array.isArray(p.fields) || p.fields.length > 3 || p.fields.some(k => !['file_path', 'offset', 'limit'].includes(k)))) throw Error()
+      }
+      if (verified !== undefined) {
+        if (content.verifiedAdditions !== true || delta !== undefined || !previous || !only(verified, 'from', 'added') ||
+            verified.from !== previous.id || coverage === '完整' && previous.coverage === '完整' ||
+            !Array.isArray(verified.added) || !verified.added.length || verified.added.length > parts.length ||
+            [previous, request].some(r => r.coverage === '局部' && !r.parts.some(p => p.source === '未关联'))) throw Error()
+        // Only the host can rule out late association of a previously anonymous object.
+        const seqs = new Set()
+        let matched = 0
+        for (const p of parts) {
+          if (p.seq === undefined) continue
+          if (seqs.has(p.seq)) throw Error()
+          seqs.add(p.seq)
+          if (p.id !== verified.added[matched]) continue
+          if (prior.has(p.id) || p.seq <= previous.after || records.get(p.seq).interrupted) throw Error()
+          matched++
+        }
+        if (matched !== verified.added.length) throw Error()
       }
       if (delta !== undefined) {
         if (!only(delta, 'from', 'kept', 'added', 'removed', 'changed', 'omitted') || previous?.coverage !== '完整' ||
@@ -304,7 +322,17 @@
     const assembled = latest.findLast(r => r.request)
     return { prompt, answer, tool, assembled, turn: past.at(-1)?.turn ?? past[start]?.turn, latest }
   }
-  if (typeof window === 'undefined') return { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus }
+  function partChanges({ delta, verified }) {
+    const changes = new Map()
+    for (const id of (delta ?? verified)?.added ?? []) changes.set(id, '新增')
+    if (delta) {
+      for (const id of delta.kept) changes.set(id, '沿用')
+      for (const id of delta.changed) changes.set(id, '变化')
+      for (const id of delta.removed) changes.set(id, '移除')
+    }
+    return changes
+  }
+  if (typeof window === 'undefined') return { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, partChanges }
 
   window.__ModuleLoader__.load({ id, factory(require) {
     const { createElement: h, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react')
@@ -406,7 +434,8 @@
                 onChange: e => { confirm(false); const value = e.target.value; setSelection(/[^\u4e00-\u9fff0-9:：,，\n]/u.test(value) ? '' : value) } })),
             requested && check(confirmed, confirm, en ? 'Confirm dedicated classroom session and scope' : '确认这是专用教学会话，允许展示以上内容'),
             button(requested ? (en ? 'Authorize selected content' : '授权本次示教内容') : (en ? 'Observe status only' : '仅观察状态'),
-              () => stream.start(owner, requested ? { version: 1, dialogue, context, materials } : false),
+              () => stream.start(owner, requested ? { version: 1, dialogue, context, materials,
+                ...context ? { verifiedAdditions: true } : {} } : false),
               { disabled: !!requested && (!confirmed || !materials), className: 'tp-primary' })))
       }
       function Panel({ sessionId, useTabInfo }) {
@@ -549,14 +578,20 @@
       for (const { source } of request.parts) counts.set(source, (counts.get(source) ?? 0) + 1)
       return [...counts].map(([source, count]) => source + (count > 1 ? ` ×${count}` : '')).join(' · ')
     }
+    function partialComparison(request) {
+      if (!request.verified) return request.coverage === '局部' && '局部'
+      return box('tp-row tp-counts', h('span', null, '局部对照'),
+        h('strong', null, `已确认新增 ${request.verified.added.length} 条`))
+    }
     function RequestDetail({ request, past, select }) {
       const { parts, delta } = request
+      const changes = partChanges(request)
       const bySeq = new Map(past.map(item => [item.seq, item]))
       const previous = bySeq.get(`R${delta?.from}`)?.request
       const labels = { user: '用户', assistant: '模型', system: '系统', developer: '开发者', tool: '工具', definition: '定义', unknown: '未知' }
       function part(p, i, removed = false) {
         const item = bySeq.get(p.seq)
-        const change = !delta ? '' : removed ? '移除' : delta.added.includes(p.id) ? '新增' : delta.changed.includes(p.id) ? '变化' : '沿用'
+        const change = changes.get(p.id) ?? ''
         return h('div', { key: `${removed}-${i}`, className: 'tp-part', 'data-change': change },
           box('tp-row', change && bold(change), h('span', null, p.source), p.role !== 'definition' && h('span', null, labels[p.role]),
             item && button(`[${p.seq}]`, () => select(p.seq)), !item?.text && !item?.error && !p.name && icon('hide', '仅组成')),
@@ -566,7 +601,7 @@
       // Group only adjacent metadata with the same role and baseline. Keep every item in order.
       const groups = []
       for (const [i, p] of parts.entries()) {
-        const fold = !p.name && p.seq === undefined && (!delta || delta.kept.includes(p.id))
+        const fold = !p.name && p.seq === undefined && (!delta || changes.get(p.id) === '沿用')
         const last = groups.at(-1)
         if (!fold || !last?.fold || last.source !== p.source || last.role !== p.role)
           groups.push({ fold, role: p.role, source: p.source, key: i, items: [] })
@@ -574,7 +609,7 @@
       }
       return box('tp-parts', groups.map(({ source, key, items }) => items.length === 1 ? items[0] :
         h('details', { key }, h('summary', null, `${delta ? '沿用 ' : ''}${source} ×${items.length}`), items)),
-        previous?.parts.filter(p => delta.removed.includes(p.id)).map((p, i) => part(p, i, true)),
+        previous?.parts.filter(p => changes.get(p.id) === '移除').map((p, i) => part(p, i, true)),
         delta?.omitted.map(seq => button(`未纳入 · 工具返回 [${seq}]`, () => select(seq), { key: seq })))
     }
     function Scene({ row, frame, current, tick, inspect, content }) {
@@ -598,7 +633,7 @@
         content && tool && (tool.text || tool.error) && button(payload(tool, false, true), () => inspect(tool.seq),
           { className: 'tp-result', 'data-mark': action(tool).mark }),
         content ? request && button(box('tp-request-body', box('tp-row', icon('stack'), bold(`请求组成 ${request.id}`),
-          request.coverage === '局部' && '局部', icon('next'), request.delta &&
+          icon('next'), partialComparison(request), request.delta &&
           box('tp-row tp-counts', h('span', null, `沿用 ${request.delta.kept.length}`), h('strong', null, `新增 ${request.delta.added.length}`),
             h('span', null, `移除 ${request.delta.removed.length}`), request.delta.changed.length > 0 && h('span', null, `变化 ${request.delta.changed.length}`))),
           h('span', null, summary(request))), () => inspect(assembled.seq),
@@ -616,11 +651,11 @@
         h(Wires, { from, mark, tick }))
     }
     function evidence(row, current, select, past) {
-      const delta = row.request?.delta
+      const comparison = row.request?.delta ?? row.request?.verified
       return h(Fade, { className: 'tp-evidence', vertical: true, key: row.seq }, h('aside', { 'aria-label': '当前依据' },
-        box('tp-row', bold(row.request ? `请求 ${row.request.id}` : `[${row.seq}]`), row.request?.coverage === '局部' && '局部',
+        box('tp-row', bold(row.request ? `请求 ${row.request.id}` : `[${row.seq}]`), row.request && partialComparison(row.request),
           row.step !== undefined && h('span', null, `步骤 ${row.step}`), index(row.ms) && h('span', null, `+${row.ms} ms`),
-          delta && button(`对照请求 ${delta.from}`, () => select(`R${delta.from}`)),
+          comparison && button(`对照请求 ${comparison.from}`, () => select(`R${comparison.from}`)),
           row.requestSeq !== undefined && button(box('tp-row', icon('back'), `请求 [${row.requestSeq}]`), () => select(row.requestSeq)),
           row.added && box('tp-row', icon('link'), icon('add'), '会话新增', !row.read && icon('unknown', '后续请求包含未知'))),
         row.schedule && box('tp-row', icon('file'), '课程安排表', row.text && h('span', null, 'L2')),

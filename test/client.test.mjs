@@ -7,7 +7,7 @@ import { observe } from '../probe/observe.mjs'
 import { teaching } from '../probe/teaching.mjs'
 
 // Run the classic script's non-browser branch. No React, layout or DOM substitute.
-const { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus } = runInNewContext(
+const { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, partChanges } = runInNewContext(
   await readFile(new URL('../probe/client.js', import.meta.url), 'utf8'),
   { AbortController, AbortSignal, setTimeout, clearTimeout, crypto, TextEncoder })
 
@@ -36,6 +36,35 @@ test('只允许明确的别名与行号；版本、正文范围、字段及引�
   assert.equal(stream.getSnapshot().view, view)
   leave(); await task
   assert.equal(stream.getSnapshot().view, undefined)
+})
+
+test('局部对照要求协商、相邻、身份唯一且事件发生在两次组装之间', async () => {
+  const permission = { version: 1, dialogue: false, context: true, materials: [], verifiedAdditions: true }
+  const { view } = update()
+  const old = { role: 'user', source: '未关联' }
+  const prompt = seq => ({ role: 'user', source: '当前提问', seq, id: seq + 1 })
+  view.records.push({ ...view.records[0], seq: 1 })
+  Object.assign(view, { version: 1, fragments: [], latestSeq: 1, requests: [
+    { id: 1, after: 0, turn: 1, step: 1, coverage: '局部', parts: [old, prompt(0)] },
+    { id: 2, after: 1, turn: 2, step: 1, coverage: '完整', parts: [prompt(0), prompt(1)], verified: { from: 1, added: [2] } },
+  ] })
+  await validate(view, permission)
+  assert.equal(partChanges(view.requests[0]).size, 0)
+  const changes = partChanges(view.requests[1])
+  assert.equal(changes.size, 1)
+  assert.equal(changes.get(2), '新增')
+  const records = timeline(view), fixed = pin(records, 'R1')
+  assert.equal(position({ records }, fixed).row.request.verified, undefined)
+  assert.equal(position({ records }, null).row.request.verified.from, 1)
+  await assert.rejects(validate(view, { ...permission, verifiedAdditions: false }))
+  for (const change of [r => r.verified.from++, r => r.delta = {}, r => r.verified.raw = 'PRIVATE',
+    r => r.verified.added = [], r => r.verified.added.push(2), r => r.verified.added = [1],
+    r => r.verified.added = [3], r => r.parts[1].seq = 0, r => r.parts[1].seq = 2,
+    r => r.parts[1] = { role: 'definition', source: '工具定义', id: 2 }]) {
+    const packet = structuredClone(view)
+    change(packet.requests[1])
+    await assert.rejects(validate(packet, permission))
+  }
 })
 
 test('相同事件数换题后默认角色摘录变化；固定到应用请求时不见未来答案', async () => {

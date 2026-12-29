@@ -9,7 +9,8 @@ const index = n => Number.isSafeInteger(n) && n >= 0
 
 // The page names reviewed lines; paths and fingerprints only come from local config.
 function grant(input, catalog) {
-  if (!input || input.version !== 1 || !only(input, 'version', 'dialogue', 'context', 'materials') ||
+  if (!input || input.version !== 1 || !only(input, 'version', 'dialogue', 'context', 'materials', 'verifiedAdditions') ||
+      Object.hasOwn(input, 'verifiedAdditions') && (!input.context || input.verifiedAdditions !== true) ||
       typeof input.dialogue !== 'boolean' || typeof input.context !== 'boolean' ||
       !Array.isArray(input.materials) || input.materials.length > 8 ||
       !(input.dialogue || input.context || input.materials.length)) return null
@@ -35,7 +36,8 @@ function grant(input, catalog) {
       materials.set(item.file, { alias, lines: new Map(lines.map(n => [n, item.lines[n]])) })
     }
   }
-  return { version: 1, dialogue: input.dialogue, context: input.context, materials }
+  return { version: 1, dialogue: input.dialogue, context: input.context, materials,
+    verifiedAdditions: Object.hasOwn(input, 'verifiedAdditions') }
 }
 
 // Keep only the identity and replay boundary, never the reader or its log.

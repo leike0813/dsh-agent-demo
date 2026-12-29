@@ -159,7 +159,15 @@ export function teaching(snapshot, content) {
         if (name === 'read') Object.assign(part, { name, fields })
         return part
       })
-      view.requests.push({ id, turn, step, after, coverage, parts, ...delta ? { delta } : {} })
+      const entry = { id, turn, step, after, coverage, parts }
+      if (delta) entry.delta = delta
+      if (content.verifiedAdditions === true && request.verified) {
+        const { from, added } = request.verified
+        if (delta || !index(from) || !Array.isArray(added) || !added.length || added.length > parts.length ||
+            !added.every(index)) return null
+        entry.verified = { from, added: added.slice() }
+      }
+      view.requests.push(entry)
     }
   }
   if (Buffer.byteLength(JSON.stringify(view)) > 128 * 1024) {

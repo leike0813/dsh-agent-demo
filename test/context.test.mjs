@@ -78,6 +78,77 @@ test('不碰其他会话字段，已归属请求的组成读取失败只断比�
   assert.ok(ledger.snapshot().every(r => !r.delta))
 })
 
+test('局部对照只标新带入的对象，迟到关联、运行环境、未带入和重复均不计', () => {
+  const session = { id: 's' }, ledger = context(session, assert.fail)
+  let seq = 0, step = 0
+  const emit = (type, data) => ledger.event({ type, data, seq: seq++ })
+  const prompt = () => ({ role: 'user', source: { kind: 'user' }, get content() { assert.fail() } })
+  const old = prompt(), late = prompt(), first = prompt(), next = prompt(), answer = { role: 'assistant' }
+  const runtime = { role: 'user', source: { kind: 'runtime-context' } }, result = { role: 'tool' }
+  function call(messages, advance = 1) {
+    const pos = { turn: 1, step: step += advance }, signal = new AbortController().signal
+    emit('step/start', pos)
+    ledger.prepare({ agent: { session }, signal, ...pos })
+    const options = { sessionId: session.id, messages, signal }
+    ledger.capture(options, () => true, () => session)
+    assert.equal(ledger.capture(options, () => true, () => session), false)
+    emit('step/end', pos)
+    return ledger.snapshot().at(-1)
+  }
+  emit('turn/start', { turn: 1 })
+  emit('user/message', first)
+  assert.equal(call([old, late, first]).verified, undefined)
+  emit('assistant/message', { message: answer })
+  emit('user/message', late)
+  emit('user/message', next)
+  emit('user/message', runtime)
+  const b = call([old, first, answer, late, next, runtime])
+  assert.deepEqual(b.verified, { from: 1, added: [b.parts[2].id, b.parts[4].id] })
+  assert.equal(b.delta, undefined)
+  emit('tool/result', { message: { role: 'tool' } })
+  emit('tool/result', { message: result })
+  const c = call([first, result])
+  assert.equal(c.coverage, '完整')
+  assert.deepEqual(c.verified, { from: b.id, added: [c.parts[1].id] })
+  const fresh = prompt()
+  emit('user/message', fresh)
+  const d = call([old, fresh])
+  assert.deepEqual(d.verified, { from: c.id, added: [d.parts[1].id] })
+  assert.equal(call([old, first]).verified, undefined)
+  for (const gap of ['skip', 'retry']) {
+    if (gap === 'retry') emit('llm/retry', {})
+    const question = prompt()
+    emit('user/message', question)
+    assert.equal(call([old, question], gap === 'skip' ? 2 : 1).verified, undefined)
+    const again = prompt()
+    emit('user/message', again)
+    const baseline = call([old, again])
+    assert.equal(baseline.verified, undefined)
+    const final = prompt()
+    emit('user/message', final)
+    assert.equal(call([old, final]).verified.from, baseline.id)
+  }
+  emit('turn/end', { turn: 1, reason: { kind: 'completed' } })
+  const count = ledger.snapshot().length
+  call([old, first])
+  assert.equal(ledger.snapshot().length, count)
+})
+
+test('换轮跳步不能成为基线，取消后的首个正常轮可以重建基线', () => {
+  const session = { id: 's' }, ledger = context(session, assert.fail), old = { role: 'assistant' }
+  let seq = 0
+  const emit = (type, data) => ledger.event({ type, data, seq: seq++ })
+  for (let turn = 1; turn <= 5; turn++) {
+    const pos = { turn, step: turn === 2 ? 99 : 1 }, signal = new AbortController().signal
+    const q = { role: 'user', source: { kind: 'user' } }
+    emit('turn/start', { turn }); emit('step/start', pos); emit('user/message', q)
+    ledger.prepare({ ...pos, signal, agent: { session } })
+    ledger.capture({ sessionId: session.id, signal, messages: [old, q] }, () => true, () => session)
+    emit('step/end', pos); emit('turn/end', { turn, reason: { kind: turn === 3 ? 'aborted' : 'completed' } })
+  }
+  assert.deepEqual(ledger.snapshot().map(r => r.verified?.from), [undefined, undefined, undefined, undefined, 4])
+})
+
 test('同文异源按对象比较：沿用、移除、未纳入、重试与未关联项', () => {
   const session = { id: 's' }, agent = { session }
   const ledger = context(session, assert.fail)

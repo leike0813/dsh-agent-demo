@@ -29,6 +29,28 @@ test('内容引用只来自当前授权；超出 UTF-8 总预算时整包撤回'
   assert.deepEqual(full.records, [])
 })
 
+test('局部新增仅投影协商过的编号，旧端不收到扩展字段', () => {
+  const content = { version: 1, dialogue: false, context: true, materials: new Map() }
+  const scope = observe(owner, 'control', true, content)
+  const old = { role: 'user' }
+  for (const step of [1, 2]) {
+    const pos = { turn: 1, step }, signal = new AbortController().signal
+    if (step === 1) scope.accept(owner, event(0, 'turn/start'))
+    scope.accept(owner, event(step * 2 - 1, 'step/start', pos))
+    const data = { role: 'user', source: { kind: 'user' } }
+    scope.accept(owner, { seq: step * 2, type: 'user/message', data })
+    scope.boundary.prepare({ ...pos, signal, agent: { session: owner } })
+    scope.boundary.capture({ sessionId: owner.id, signal, messages: [old, data] }, () => true, () => owner)
+  }
+  const snapshot = scope.snapshot(), request = snapshot.requests[1]
+  request.verified.raw = 'PRIVATE'
+  assert.equal(teaching(snapshot, content).requests[1].verified, undefined)
+  const view = teaching(snapshot, { ...content, verifiedAdditions: true })
+  assert.deepEqual(view.requests[1].verified, { from: 1, added: [request.parts[1].id] })
+  request.verified.added = [{ raw: 'PRIVATE' }]
+  assert.equal(teaching(snapshot, { ...content, verifiedAdditions: true }), null)
+})
+
 test('模拟：轮次和步骤按实出现，不读正文、不推断输入所属轮次', () => {
   const secret = { get content() { throw Error('PRIVATE') } }
   const view = run('control', event(0, 'turn/start'), event(1, 'step/start'),
