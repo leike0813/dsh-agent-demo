@@ -1,0 +1,202 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { teaching } from '../probe/teaching.mjs'
+import { observe } from '../probe/observe.mjs'
+import { lines, event, call, result, end } from '../examples/events.mjs'
+
+const owner = { id: 'PRIVATE-session', seq: 0 }
+function run(material, ...events) {
+  const scope = observe(owner, material)
+  for (const e of events) scope.accept(owner, e)
+  return teaching(scope.snapshot())
+}
+
+test('内容引用只来自当前授权；超出 UTF-8 总预算时整包撤回', () => {
+  const content = { version: 1, dialogue: true, context: false, materials: new Map() }
+  const scope = observe(owner, 'control', true, content)
+  const emit = seq => scope.accept(owner, event(seq, 'user/message', { role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '请'.repeat(513) }] }))
+  emit(0)
+  assert.equal(teaching(scope.snapshot()), null)
+  const first = teaching(scope.snapshot(), content)
+  assert.equal(first.records[0].fragmentId, first.fragments[0].id)
+  assert.equal(first.fragments[0].text.length, 512)
+  assert.equal(first.fragments[0].partial, true)
+  for (let i = 1; i < 95; i++) emit(i)
+  const full = teaching(scope.snapshot(), content)
+  assert.ok(full.stopped && full.gaps.includes('容量已满'))
+  assert.deepEqual(full.fragments, [])
+  assert.deepEqual(full.records, [])
+})
+
+test('模拟：轮次和步骤按实出现，不读正文、不推断输入所属轮次', () => {
+  const secret = { get content() { throw Error('PRIVATE') } }
+  const view = run('control', event(0, 'turn/start'), event(1, 'step/start'),
+    event(2, 'user/message', { source: { kind: 'context' } }),
+    event(3, 'user/message', { source: { kind: 'user' }, message: secret }),
+    event(4, 'request/context'), event(5, 'assistant/message', { message: secret }),
+    event(6, 'step/end'), event(6, 'step/end'), end(7),
+    event(8, 'turn/start', { turn: 2 }), event(9, 'step/start', { turn: 2, step: 3 }))
+  assert.deepEqual(view.records.map(r => [r.seq, r.kind]), [
+    [0, 'turn_started'], [1, 'step_started'], [3, 'prompt_received'], [5, 'model_reply'],
+    [6, 'step_ended'], [7, 'turn_ended'], [8, 'turn_started'], [9, 'step_started'],
+  ])
+  assert.equal(view.records[2].turn, undefined)
+  assert.equal(view.latestSeq, 9)
+  assert.equal(view.source, '模拟')
+  assert.equal(teaching(observe(owner, 'control', true).snapshot()).source, '实测')
+  assert.deepEqual(view.gaps, [])
+  assert.equal(teaching(null), null)
+})
+
+test('Web 提问只认本机所有者的用户来源，不读取消息正文', () => {
+  const prompt = (seq, source, role = 'user') => ({ seq, type: 'user/message', data: {
+    role, source, get content() { throw Error('PRIVATE') },
+  } })
+  const web = { kind: 'user-rpc' }
+  const view = run('B', prompt(0, web), prompt(1, { ...web, principal: { kind: 'guest' } }),
+    prompt(2, { kind: 'unknown' }), prompt(3, web, 'assistant'), prompt(4, undefined))
+  assert.deepEqual(view.records.map(r => [r.seq, r.kind]), [[0, 'prompt_received']])
+  assert.deepEqual(view.gaps, [])
+})
+
+test('模拟：固定请求不带未来状态；仅返回位置有获准行和同次会话新增', () => {
+  const scope = observe(owner, 'A')
+  scope.accept(owner, call(0, 'PRIVATE-id'))
+  const before = teaching(scope.snapshot())
+  for (const e of [result(1, 'PRIVATE-id'), event(2, 'step/start', { step: 2 }),
+    event(3, 'assistant/message', { step: 2 }), end(4)]) scope.accept(owner, e)
+  const after = teaching(scope.snapshot())
+  assert.deepEqual(after.records[0], before.records[0])
+  assert.equal(before.records[0].schedule, true)
+  assert.deepEqual(after.records.map(r => r.kind), ['tool_request', 'tool_result_success', 'next_step', 'model_reply', 'turn_ended'])
+  assert.doesNotMatch(JSON.stringify(before), /晨星拓印|成功|失败|added|result|PRIVATE/)
+  assert.doesNotMatch(JSON.stringify(after), /PRIVATE|陶艺|\.txt/)
+  const returned = after.records[1]
+  assert.equal(returned.schedule, true)
+  assert.equal(returned.requestSeq, 0)
+  assert.equal(returned.text, lines[1])
+  assert.equal(returned.added, true)
+  assert.equal(after.requestInclusion, '未知')
+  const tampered = scope.snapshot()
+  const withdrawn = teaching({ ...tampered, changes: [] })
+  assert.ok(!JSON.stringify(withdrawn).includes(lines[1]))
+  assert.equal(withdrawn.records[1].added, undefined)
+  tampered.records[1].text = 'PRIVATE'
+  assert.equal(teaching(tampered).records[1].text, undefined)
+  tampered.gaps.push('PRIVATE')
+  assert.doesNotMatch(JSON.stringify(teaching(tampered)), /PRIVATE|added/)
+})
+
+test('模拟：两次失败仍能正常结束；无明确错误码不推断原因', () => {
+  const failure = result(3, 'retry', true)
+  failure.data.error.code = 'PRIVATE'
+  const view = run('B', call(0), result(1, 'c', true), call(2, 'retry'), failure, end(4))
+  assert.deepEqual(view.records.map(r => [r.kind, r.call]), [
+    ['tool_request', 1], ['tool_result_failure', 1], ['tool_request', 2], ['tool_result_failure', 2], ['turn_ended', undefined],
+  ])
+  assert.equal(view.records[1].error, '文件未找到')
+  assert.equal(view.records[3].error, undefined)
+  assert.doesNotMatch(JSON.stringify(view), /晨星拓印|PRIVATE|added/)
+})
+
+test('模拟：匿名和课表请求统一编号，反序按调用配对，去重并撤回冲突', () => {
+  const scope = observe(owner, 'A')
+  for (const e of [call(0, 'other', { file_path: 'PRIVATE' }), result(1, 'other'), call(2),
+    call(3, 'parallel'), result(4, 'parallel', true), result(5), result(5)]) scope.accept(owner, e)
+  const before = teaching(scope.snapshot())
+  assert.deepEqual(before.records.map(r => [r.call, r.requestSeq, r.schedule]), [
+    [1, undefined, undefined], [1, 0, undefined], [2, undefined, true], [3, undefined, true], [3, 3, true], [2, 2, true],
+  ])
+  assert.equal(before.records.at(-1).text, lines[1])
+  scope.accept(owner, result(6, 'c', true))
+  const after = teaching(scope.snapshot())
+  assert.equal(after.records.find(r => r.seq === 5).kind, 'unattributed')
+  assert.equal(after.latestSeq, 4)
+  assert.deepEqual(after.records.filter(r => r.call).map(r => r.call), [1, 1, 3, 3])
+  assert.deepEqual(after.records.filter(r => r.schedule).map(r => r.seq), [3, 4])
+  assert.doesNotMatch(JSON.stringify(after), /晨星拓印|PRIVATE|added/)
+  scope.accept(owner, call(7, 'other'))
+  const withdrawn = teaching(scope.snapshot())
+  assert.deepEqual(withdrawn.records.filter(r => r.call).map(r => r.call), [3, 3])
+  assert.doesNotMatch(JSON.stringify(withdrawn), /tool_result_success/)
+})
+
+test('模拟：非课表调用只显示请求和配对状态，返回本身不能授权详情', () => {
+  for (const material of ['control', 'A', 'B']) {
+    const scope = observe(owner, material)
+    const request = call(0, 'PRIVATE')
+    if (material !== 'control') request.data.name = 'PRIVATE-tool'
+    for (const e of [request, call(1, 'retry', { file_path: 'PRIVATE' }), result(2, 'retry', true),
+      result(3, 'PRIVATE'), result(3, 'PRIVATE')]) scope.accept(owner, e)
+    const snapshot = scope.snapshot()
+    Object.assign(snapshot.records[2], { schedule: true, error: '文件未找到' })
+    Object.assign(snapshot.records[3], { schedule: true, visibility: '局部', text: lines[1] })
+    snapshot.changes.push({ layer: '会话新增', from: 0, to: 3, result: 3 })
+    const view = teaching(snapshot)
+    assert.deepEqual(view.gaps, [])
+    assert.deepEqual(view.records.map(r => [r.kind, r.call, r.requestSeq]), [
+      ['tool_request', 1, undefined], ['tool_request', 2, undefined],
+      ['tool_result_failure', 2, 1], ['tool_result_success', 1, 0],
+    ])
+    assert.ok(view.records.every(r => r.visibility === '隐藏'))
+    assert.doesNotMatch(JSON.stringify(view), /PRIVATE|晨星拓印|schedule|text|error|added|name|arguments/)
+  }
+})
+
+test('模拟：乱序与失配不连线；可确认成功但不可见时不补正文', () => {
+  const mismatch = result(1)
+  mismatch.data.message.source.callId = 'PRIVATE'
+  for (const view of [run('A', result(1), call(0)), run('control', result(1), call(0)),
+    run('A', result(0)), run('A', call(0), mismatch)]) {
+    assert.ok(view.gaps.length)
+    const orphan = view.records.find(r => r.kind === 'unattributed')
+    assert.ok(orphan)
+    assert.equal(orphan.call, undefined)
+    assert.doesNotMatch(JSON.stringify(view), /晨星拓印|PRIVATE|added|requestSeq/)
+  }
+  for (const [material, returned, visibility] of [['B', result(1), '隐藏'], ['A', result(1, 'c', false, 'x'.repeat(8193)), '截断']]) {
+    const view = run(material, call(0), returned)
+    assert.equal(view.records[1].kind, 'tool_result_success')
+    assert.equal(view.records[1].visibility, visibility)
+    assert.doesNotMatch(JSON.stringify(view), /晨星拓印|added/)
+  }
+})
+
+test('模拟：断联或序号缺口只保留单条可信事实，停止后不补历史', () => {
+  const scope = observe(owner, 'A')
+  scope.accept(owner, call(0))
+  scope.accept(owner, result(1))
+  scope.disconnect()
+  scope.accept(owner, end(2))
+  assert.ok(!JSON.stringify(scope.snapshot()).includes(lines[1]))
+  const stopped = teaching(scope.snapshot())
+  assert.equal(stopped.stopped, true)
+  for (const view of [stopped, run('A', call(0), result(2))]) {
+    assert.equal(view.coverage, '有缺口')
+    assert.equal(view.latestSeq, view.records[1].seq)
+    assert.equal(view.records[1].visibility, '隐藏')
+    assert.equal(view.records[1].text, undefined)
+    assert.equal(view.records[1].added, undefined)
+  }
+})
+
+test('模拟：未决、取消、回复中断和其他终止原因不能混同', () => {
+  const unclear = result(1)
+  delete unclear.data.message.isError
+  const pending = run('A', call(0), unclear, end(2))
+  assert.equal(pending.records[1].kind, 'unknown')
+  assert.equal(pending.records[2].missingPendingResult, undefined)
+  const missing = run('A', call(0), end(1))
+  assert.equal(missing.records[0].missingPendingResult, undefined)
+  assert.equal(missing.records[1].missingPendingResult, true)
+  const aborted = run('control', event(0, 'assistant/message', { interrupted: true }), end(1, 'aborted'))
+  assert.equal(aborted.records[0].interrupted, true)
+  assert.equal(aborted.records[1].kind, 'turn_canceled')
+  for (const reason of ['interrupted', 'error', 'blocked', 'PRIVATE']) {
+    const view = run('control', end(0, reason))
+    assert.equal(view.latestSeq, null)
+    assert.equal(view.records[0].kind, 'unknown')
+    assert.doesNotMatch(JSON.stringify(view), /PRIVATE/)
+  }
+})

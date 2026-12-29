@@ -1,14 +1,26 @@
 {
   "name": "@local/teaching-probe",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "engines": { "dsh": "0.3.0-rc.4" },
+  "engines": { "dsh": "0.4.0-rc.1" },
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
-  "files": ["index.js", "observe.mjs", "evidence.mjs", "locale", "icon.svg", "cordis.patch.yml"]
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web", "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "files": ["index.js", "bridge.mjs", "teaching.mjs", "client.js", "observe.mjs", "context.mjs", "evidence.mjs", "locale", "icon.svg", "cordis.patch.yml"]
 }

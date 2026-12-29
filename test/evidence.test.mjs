@@ -1,8 +1,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { added } from '../probe/evidence.mjs'
+import { added, fragment } from '../probe/evidence.mjs'
 import { observe } from '../probe/observe.mjs'
 import { call, result, event, end } from '../examples/events.mjs'
+
+test('同句中的敏感范围被遮盖，工程读数与结论仍可读', () => {
+  const result = '强度 32.6 MPa，提高 12.4%'
+  for (const value of ['C:\\Users\\PRIVATE\\实验记录.txt', 'https://example.invalid/login?token=PRIVATE',
+    'Authorization: Bearer PRIVATE', '密钥：PRIVATE', 'sk-PRIVATE123456', 'PRIVATE@example.invalid',
+    '138-0000-0000', 'OpenAI_API_KEY=`PRIVATE`', '密码为“demo PRIVATE”', '“C:\\My Files\\PRIVATE.txt”', 'Claude Code', 'ChatGPT']) {
+    const f = fragment(1, '回答', `已核对 ${value}，${result}。`)
+    assert.equal(f.partial, true)
+    assert.ok(f.text.startsWith('已核对') && f.text.endsWith(`${result}。`))
+    assert.doesNotMatch(f.text, /PRIVATE|example\.invalid|138|openai|claude|chatgpt/i)
+  }
+  const engineering = '计算 80 km/h 下的 1/2 停车视距，q=0.15678901234 m³/s'
+  assert.ok(fragment(2, '回答', `读取 C:\\demo\\a.csv ${engineering}`).text.endsWith(engineering))
+})
 
 test('模拟：整批已提交，当前通知看不到未来；会话新增不等于请求包含', () => {
   const session = { id: 's', seq: 0, get surface() { throw Error() } }

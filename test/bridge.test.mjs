@@ -1,0 +1,258 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { apply, controller } from '../probe/index.js'
+import { call, result, lines } from '../examples/events.mjs'
+
+function mount(t, materials) {
+  const session = { id: 'private-id', seq: 5, header: { id: 'private-id', createdAt: 123, version: 4 } }
+  const peer = () => {
+    const lifetime = new AbortController()
+    return { principal: { kind: 'owner' }, signal: lifetime.signal, exit: () => lifetime.abort() }
+  }
+  const owner = peer(), listeners = new Map()
+  let dispatch
+  const cold = { header: session.header, seq: 5, persistedEventCount: 5,
+    get events() { throw Error('不应读取历史') } }
+  const ctx = {
+    webServer: { host: '127.0.0.1' },
+    connection: { allowsRemoteAuthorities: false, rpc: { handle(path, fn) { dispatch = fn } } },
+    sessions: new Map([[session.id, session]]),
+    sessionData: { async open(id, opts) {
+      assert.deepEqual(opts, { mode: 'read' })
+      if (id !== session.id) throw Error('PRIVATE')
+      return cold
+    } },
+    on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name) },
+    effect(start) { t.after(start()) }, inject(names, fn) { t.after(fn(ctx)) },
+  }
+  apply(ctx, { simulation: true, materials })
+  const send = (method, body, who = owner, signal = new AbortController().signal) => dispatch(method, body, signal, who)
+  const prepare = (who = owner) => send('prepare', { sessionId: session.id }, who)
+  async function start(allowApprovedLine = false) {
+    const { key } = (await send('prepare', { sessionId: session.id, allowApprovedLine })).value
+    assert.equal(controller().snapshot(), null)
+    const { phase, revision, view } = (await send('start', { key })).value
+    if (phase === 'connected') {
+      assert.equal(view.source, '实测')
+      assert.deepEqual(view.records, [])
+    } else {
+      assert.equal(phase, 'waiting')
+      assert.equal(view, undefined)
+    }
+    return { key, revision }
+  }
+  function announce(s) {
+    ctx.sessions.set(s.id, s)
+    listeners.get('session/created')?.(s)
+  }
+  return { ctx, session, send, prepare, start, owner, peer, listeners, announce, cold,
+    emit: (event, s = session) => listeners.get('session/event')?.(s, event) }
+}
+
+test('专用授权只接受本机已审范围，不继承旧许可，预占不读事件，超时销毁', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const alias = '实验记录', file = 'sample.txt'
+  const { session, send, listeners, peer } = mount(t, [{ alias, file, lines: { 3: 'a'.repeat(64) } }])
+  const content = { version: 1, dialogue: false, context: false, materials: [{ alias, lines: [3] }] }
+  const input = { sessionId: session.id, content }
+  for (const change of [{ version: 2 }, { path: file }, { materials: [] }, { dialogue: 1 },
+    { materials: [{ alias, lines: [3, 4] }] }, { materials: [{ alias, lines: [3], file }] },
+    { materials: [{ alias: file, lines: [3] }] }, { materials: [{ alias, lines: [3, 3] }] }]) {
+    assert.equal((await send('prepare', { ...input, content: { ...content, ...change } })).ok, false)
+  }
+  assert.equal((await send('prepare', { ...input, allowApprovedLine: false })).ok, false)
+  const ticket = await send('prepare', input)
+  assert.ok(ticket.ok)
+  assert.equal(listeners.has('session/event'), false)
+  assert.equal((await send('prepare', input, peer())).error.code, 'teaching/busy')
+  const start = await send('start', ticket.value)
+  assert.ok(start.ok)
+  assert.doesNotMatch(JSON.stringify(start), /sample|aaaa/)
+  t.mock.timers.tick(6001)
+  assert.equal(listeners.size, 0)
+  assert.equal(controller().snapshot(), null)
+})
+
+test('授权后才挂请求观察；只读组成不取正文，旧代回调不能恢复引用', async t => {
+  const { ctx, session, send, listeners, emit } = mount(t)
+  const content = { version: 1, dialogue: false, context: true, materials: [] }
+  const prepare = () => send('prepare', { sessionId: session.id, content })
+  assert.equal((await send('start', (await prepare()).value)).ok, false)
+  assert.equal(listeners.size, 0)
+  ctx.loader = { entries: () => [{ options: { name: '@deepseek-ai/dsh-llm' }, moduleNamespace: { isAgentLoopRequest: () => true } }] }
+  const key = (await prepare()).value
+  assert.equal(listeners.has('llm/stream'), false)
+  const start = await send('start', key)
+  const position = { turn: 1, step: 1 }, signal = new AbortController().signal
+  emit({ seq: 5, type: 'turn/start', data: position })
+  emit({ seq: 6, type: 'step/start', data: position })
+  const next = () => signal
+  listeners.get('agent/request')({ ...position, agent: { session }, signal }, next)
+  let reads = 0
+  const data = { role: 'user', source: { kind: 'user' }, get content() { reads++; return [] } }
+  emit({ seq: 7, type: 'user/message', data })
+  const stream = listeners.get('llm/stream')
+  assert.equal(stream({ signal, sessionId: session.id, messages: [data] }, next), signal)
+  const { view } = (await send('watch', { ...key, revision: start.value.revision })).value
+  assert.equal(view.requests[0].parts[0].seq, 7)
+  assert.deepEqual(view.fragments, [])
+  await send('stop', key)
+  assert.equal(listeners.size, 0)
+  assert.equal(stream({ get sessionId() { reads++ } }, next), signal)
+  assert.equal(reads, 0)
+})
+
+test('旧配置不开放模拟、外部事件或材料；仅本机 owner 持有者有权使用', async t => {
+  const { ctx, session, send, prepare, start, peer } = mount(t)
+  assert.equal(controller().setSimulation, undefined)
+  assert.equal(controller().dispatch, undefined)
+  assert.equal((await send('mode', {})).ok, false)
+  for (const extra of [{ simulation: true }, { material: 'A' }, { event: call(5) }, { allowApprovedLine: 1 },
+    { sessionId: '' }, { sessionId: '../private' }, { sessionId: 'missing' }]) {
+    const response = await send('prepare', { sessionId: session.id, ...extra })
+    assert.equal(response.error.code, 'teaching/closed')
+    assert.doesNotMatch(JSON.stringify(response), /private|missing|PRIVATE/)
+  }
+  assert.equal((await prepare({ ...peer(), principal: { kind: 'agent' } })).ok, false)
+  ctx.webServer.host = '0.0.0.0'
+  assert.equal((await prepare()).ok, false)
+  ctx.webServer.host = '127.0.0.1'
+  ctx.connection.allowsRemoteAuthorities = true
+  assert.equal((await prepare()).ok, false)
+  ctx.connection.allowsRemoteAuthorities = false
+  const run = await start()
+  assert.equal((await prepare()).error.code, 'teaching/busy')
+  assert.equal((await send('watch', run, peer())).ok, false)
+  assert.equal((await send('stop', { key: run.key }, peer())).ok, false)
+  assert.equal((await send('start', { key: run.key })).ok, false)
+  assert.equal(controller().authorize(session, 'A'), false)
+  assert.ok(controller().isBound(session, 'B'))
+  ctx.sessions.set(session.id, { ...session })
+  assert.equal((await send('watch', run)).ok, false)
+  assert.equal(controller().snapshot(), null)
+  const next = await start()
+  ctx.connection.allowsRemoteAuthorities = true
+  assert.equal((await send('watch', next)).ok, false)
+  assert.equal(controller().snapshot(), null)
+  ctx.connection.allowsRemoteAuthorities = false
+  assert.equal((await send('watch', next)).ok, false)
+})
+
+test('冷会话只接同一恢复起点；其他会话先运行、心跳和重复读取不影响首条', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { ctx, session, send, start, announce, emit, listeners } = mount(t)
+  ctx.sessions.clear()
+  const run = await start()
+  const other = { id: 'other', seq: 0 }
+  announce(other); emit(call(0), other)
+  const beat = send('watch', run)
+  assert.equal((await send('watch', run)).ok, false)
+  t.mock.timers.tick(1800)
+  assert.deepEqual((await beat).value, { phase: 'waiting', revision: run.revision })
+  const pending = send('watch', run)
+  Object.assign(session, { firstLiveSeq: 5, seq: 6 })
+  announce(session); emit(call(5)); emit(call(6)); emit(result(7)); emit(result(8), other)
+  const { phase, view, revision } = (await pending).value
+  assert.equal(phase, 'connected')
+  assert.ok(revision > run.revision)
+  assert.deepEqual(view.records.map(r => r.seq), [6, 7])
+  assert.ok(!JSON.stringify(view).includes(lines[1]))
+  listeners.get('session/disposed')(session)
+  assert.equal(listeners.size, 0)
+  assert.equal(controller().snapshot(), null)
+})
+
+test('恢复错代、缺失起点、已漏写、释放与停止均不得迟到转接', async t => {
+  const { ctx, session, announce, start, send, listeners } = mount(t)
+  for (const change of [{ header: { ...session.header, createdAt: 124 } }, { firstLiveSeq: 4 },
+    { firstLiveSeq: undefined }, { seq: 7 }, 'dispose', 'stop']) {
+    ctx.sessions.clear()
+    const run = await start(), created = listeners.get('session/created')
+    const live = { ...session, firstLiveSeq: 5, ...change }
+    if (change === 'stop') await send('stop', { key: run.key })
+    if (change === 'dispose') listeners.get('session/disposed')(live)
+    announce(live); created(live)
+    assert.equal((await send('watch', run)).ok, false)
+    assert.equal(listeners.size, 0)
+  }
+})
+
+test('冷读预占期间允许同一会话激活；取消的旧读不能清掉新授权', async t => {
+  const { ctx, session, prepare, send, start, cold, announce } = mount(t)
+  ctx.sessions.clear()
+  const pending = Promise.withResolvers(), request = new AbortController()
+  ctx.sessionData.open = () => pending.promise
+  const stale = send('prepare', { sessionId: session.id }, undefined, request.signal)
+  assert.equal((await prepare()).error.code, 'teaching/busy')
+  request.abort()
+  assert.equal((await stale).ok, false)
+  ctx.sessionData.open = async () => { announce({ ...session, firstLiveSeq: 5 }); return cold }
+  await start()
+  pending.resolve(cold)
+  await pending.promise
+  assert.ok(controller().snapshot())
+})
+
+test('冷读或启动前释放即撤权，同头同序替身、未公告对象和公告后漏写均不可接入', async t => {
+  const { ctx, session, prepare, send, cold, announce, listeners } = mount(t)
+  for (const stage of ['reading', 'prepared', 'unannounced', 'missed']) {
+    ctx.sessions.clear()
+    const pending = Promise.withResolvers(), live = { ...session, firstLiveSeq: 5 }
+    ctx.sessionData.open = () => pending.promise
+    const reading = prepare()
+    pending.resolve(cold)
+    const ticket = stage === 'reading' ? undefined : await reading
+    if (stage === 'unannounced') ctx.sessions.set(live.id, live)
+    else {
+      announce(live)
+      assert.equal(listeners.has('session/event'), false)
+      if (stage === 'missed') live.seq++
+      else {
+        ctx.sessions.delete(live.id)
+        listeners.get('session/disposed')(live)
+        announce({ ...live })
+      }
+    }
+    assert.equal((ticket ? await send('start', ticket.value) : await reading).ok, false)
+    assert.equal(listeners.size, 0)
+    assert.equal(controller().snapshot(), null)
+  }
+})
+
+test('同批请求和返回均可定位，冲突后重发安全快照撤回正文', async t => {
+  const { start, send, emit } = mount(t)
+  const run = await start(true)
+  const waiting = send('watch', run)
+  emit(call(5)); emit(result(6))
+  const { value: { view, revision } } = await waiting
+  assert.equal(view.records[0].text, undefined)
+  assert.equal(view.records[1].text, lines[1])
+  assert.doesNotMatch(JSON.stringify(view), /private-id|file_path|toolCallId/)
+  emit(result(7))
+  const next = await send('watch', { ...run, revision })
+  assert.equal(next.value.view.records.some(r => r.text || r.added), false)
+  assert.equal(next.value.view.latestSeq, null)
+})
+
+for (const reason of ['stop', 'revoke', 'exit', 'abort', 'timeout']) {
+  test(`授权终止：${reason} 唤醒在途读取并拒绝旧能力`, async t => {
+    if (reason === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] })
+    const { start, send, owner, listeners } = mount(t)
+    const run = await start(), request = new AbortController(), key = { key: run.key }
+    const waiting = send('watch', run, owner, request.signal)
+    if (reason === 'stop') await send('stop', key)
+    if (reason === 'revoke') controller().revoke()
+    if (reason === 'exit') owner.exit()
+    if (reason === 'abort') request.abort()
+    if (reason === 'timeout') t.mock.timers.tick(6100)
+    assert.equal((await waiting).ok, false)
+    assert.equal(controller().snapshot(), null)
+    assert.equal(listeners.size, 0)
+    assert.equal((await send('start', key)).ok, false)
+    if (reason !== 'exit') {
+      await start()
+      assert.equal((await send('stop', key)).ok, false)
+      assert.ok(controller().snapshot())
+    }
+  })
+}

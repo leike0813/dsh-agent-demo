@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>智能体工作动态剖面 · 课堂实时示教原型</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- ======================================================================
+       投影安全区 + 教师极简控制区（双分辨率 1920×1080 / 1280×720 零滚动）
+       ====================================================================== -->
+  <div class="projection-shell" id="projectionShell" role="application" aria-label="智能体工作动态剖面课堂示教界面">
+
+    <!-- 1. 顶部身份与教师极简控制栏 -->
+    <header class="top-bar">
+      <div class="identity-group">
+        <span class="sim-badge" id="simBadge">
+          <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="12" rx="2" />
+            <path d="M8 20h8" />
+            <path d="M12 16v4" />
+          </svg>
+          <span>教学模拟</span>
+        </span>
+
+        <div class="session-pill" id="sessionPill">
+          <span class="session-dot" aria-hidden="true"></span>
+          <span id="sessionAlias">教学会话 · 01</span>
+          <span class="scope-tag" id="sessionScope">获准范围：仅展示受控交接、获准课表摘录与受控错误</span>
+        </div>
+
+        <span class="mode-pill" id="modePill" data-mode="follow">
+          <span id="modeIconWrap" aria-hidden="true"></span>
+          <span id="modeLabel">待展示</span>
+        </span>
+
+        <span class="turn-badge" id="turnBadge" data-turn="idle" hidden>
+          <span id="turnLabel"></span>
+        </span>
+      </div>
+
+      <nav class="teacher-controls" aria-label="教师讲解控制">
+        <button type="button" class="ctrl-btn" id="btnToggleDetail" aria-expanded="false" aria-controls="evidencePanel" disabled>
+          <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+          <span id="btnToggleDetailText">展开依据</span>
+        </button>
+
+        <button type="button" class="ctrl-btn" id="btnReturnLatest" disabled>
+          <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12h14" />
+            <path d="m13 6 6 6-6 6" />
+          </svg>
+          <span>返回最新</span>
+          <span class="unread-pill" id="unreadPill" hidden>有新进展 +0</span>
+        </button>
+
+        <button type="button" class="ctrl-btn ctrl-btn-danger" id="btnStopClear">
+          <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="5" y="5" width="14" height="14" rx="2" />
+          </svg>
+          <span>停止展示 / 清空</span>
+        </button>
+      </nav>
+    </header>
+
+    <!-- 2. 当前交接主视觉看板（第一眼答案：方向路径胶囊 + 主动作标题 + 状态标尺结论卡） -->
+    <section class="focal-banner" id="focalBanner" data-state="idle" aria-live="polite">
+      <div class="focal-left">
+        <div class="focal-glyph" id="focalGlyph" aria-hidden="true"></div>
+
+        <div class="focal-text" id="focalTextWrap">
+          <div class="focal-kicker-row">
+            <span class="focal-route-pill" id="focalRoutePill" data-state="idle">
+              <span class="route-node-name" id="routeFrom">五区静态骨架</span>
+              <svg class="od-icon route-arrow-icon" id="routeArrowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+                <path d="M5 12h14" />
+                <path d="m13 6 6 6-6 6" />
+              </svg>
+              <span class="route-node-name" id="routeTo" hidden></span>
+            </span>
+            <span class="focal-kicker" id="focalKicker">待展示 · 静态职责关系</span>
+            <span class="pin-bookmark" id="pinBookmark" hidden>
+              <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+              </svg>
+              <span>正在讲解 · 已固定</span>
+            </span>
+          </div>
+          <h1 class="focal-title" id="focalTitle">静态职责剖面 · 等待本轮任务开始</h1>
+        </div>
+      </div>
+
+      <div class="focal-right">
+        <div class="focal-verdict-card" id="focalVerdictCard" data-state="idle">
+          <span class="focal-verdict-eyebrow" id="focalVerdictEyebrow">当前状态结论</span>
+          <div class="focal-verdict" id="focalVerdict">仅见职责边界 · 尚无运行记录</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 主舞台：五区固定剖面 + 原位依据透视栏（展开不遮主图） -->
+    <main class="workspace-band" id="workspaceBand">
+      <!-- 左侧/主区：五区动态剖面 -->
+      <section class="cutaway-stage" id="cutawayStage" aria-label="智能体五区职责与交接剖面图">
+        <!-- 顶部异常/中断提示条（仅在会引起误解时显示） -->
+        <div class="alert-strip" id="stageAlertStrip" hidden role="status">
+          <div class="alert-strip-left">
+            <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            <span id="stageAlertText"></span>
+          </div>
+          <span id="stageAlertSub"></span>
+        </div>
+
+        <!-- 动态端口锚定 SVG 连线与信标动效层（内容 SVG，独立几何） -->
+        <svg class="handoff-svg" id="handoffSvg" aria-hidden="true"></svg>
+
+        <!-- 固定五区结构骨架 -->
+        <div class="zones-grid" id="zonesGrid">
+          <!-- 列 1：提问者 -->
+          <div class="zone-col">
+            <article class="role-node role-node-questioner" id="nodeQuestioner" data-role="questioner">
+              <div class="node-cap">
+                <span class="node-cap-label">输入发起端</span>
+                <span class="node-role-badge" id="badgeQuestioner" hidden></span>
+              </div>
+              <div class="node-body">
+                <div class="node-header">
+                  <div class="node-icon-box" aria-hidden="true">
+                    <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="8" r="4" />
+                      <path d="M4 20c0-4 3.6-6 8-6s8 2 8 6" />
+                    </svg>
+                  </div>
+                  <div class="node-title-wrap">
+                    <h2 class="node-title">提问者</h2>
+                    <span class="node-tag">发起本轮问题</span>
+                  </div>
+                </div>
+                <p class="node-desc">在 DSH 中照常提出问题，不直接操作底层工具或文件。</p>
+                <div class="topic-card" id="classroomTopicCard" hidden>
+                  <span class="topic-card-label">课堂问题（备课参考，非现场输入原文）</span>
+                  <span id="classroomTopicText"></span>
+                </div>
+              </div>
+              <span class="port port-right" id="portQuestionerRight" aria-hidden="true"></span>
+            </article>
+          </div>
+
+          <!-- 列 2：应用（DeepSeek Harness）与内部可核实会话记录槽 -->
+          <div class="zone-col">
+            <article class="role-node role-node-app" id="nodeApp" data-role="app">
+              <div class="node-cap node-cap-app">
+                <span class="node-cap-label">调度与上下文中枢 · DSH</span>
+                <span class="node-role-badge" id="badgeApp" hidden></span>
+              </div>
+              <div class="node-body node-body-app">
+                <div class="node-header">
+                  <div class="node-icon-box" aria-hidden="true">
+                    <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="3" width="18" height="18" rx="3" />
+                      <path d="M3 9h18" />
+                      <path d="M9 21V9" />
+                    </svg>
+                  </div>
+                  <div class="node-title-wrap">
+                    <h2 class="node-title">应用（DSH）</h2>
+                    <span class="node-tag">DeepSeek Harness · 唯一调度枢纽</span>
+                  </div>
+                </div>
+                <p class="node-desc">负责组织上下文、接收模型请求、调度读取工具并收拢返回结果。</p>
+
+                <!-- 嵌入在应用内部的可核实会话记录槽（非独立执行者，非模型全部输入） -->
+                <div class="context-shelf" id="contextShelf" aria-label="可核实会话记录">
+                  <div class="context-shelf-head">
+                    <span class="context-shelf-title">
+                      <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M4 6h16" />
+                        <path d="M4 12h16" />
+                        <path d="M4 18h10" />
+                      </svg>
+                      <span>可核实会话记录</span>
+                    </span>
+                    <span class="context-shelf-count" id="contextShelfCount">0 项</span>
+                  </div>
+                  <ul class="context-slot-list" id="contextSlotList"></ul>
+                  <p class="context-shelf-note">上下文是应用可组织的信息集合；此处仅列可核实片段，不代表模型的全部输入。</p>
+                </div>
+              </div>
+
+              <span class="port port-left" id="portAppLeft" aria-hidden="true"></span>
+              <span class="port port-right-top" id="portAppTopRight" aria-hidden="true"></span>
+              <span class="port port-right-bottom" id="portAppBottomRight" aria-hidden="true"></span>
+            </article>
+          </div>
+
+          <!-- 列 3：上方模型 / 中间职责隔离带 / 下方读取工具 + 工作空间 -->
+          <div class="zone-col zone-col-right">
+            <!-- 上方：模型 -->
+            <article class="role-node role-node-model" id="nodeModel" data-role="model">
+              <div class="node-cap node-cap-model">
+                <span class="node-cap-label">上层推理舱 · 仅与中枢通信</span>
+                <span class="node-role-badge" id="badgeModel" hidden></span>
+              </div>
+              <div class="node-body">
+                <div class="node-header">
+                  <div class="node-icon-box" aria-hidden="true">
+                    <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 2v4" />
+                      <path d="M12 18v4" />
+                      <path d="M4.93 4.93l2.83 2.83" />
+                      <path d="M16.24 16.24l2.83 2.83" />
+                      <circle cx="12" cy="12" r="4" />
+                    </svg>
+                  </div>
+                  <div class="node-title-wrap">
+                    <h2 class="node-title">模型</h2>
+                    <span class="node-tag">推理与提出请求</span>
+                  </div>
+                </div>
+                <p class="node-desc">向应用提出“请求读取”或给出回复记录；不直接接触工作空间文件。</p>
+              </div>
+              <span class="port port-left" id="portModelLeft" aria-hidden="true"></span>
+            </article>
+
+            <!-- 职责隔离带：物理阻断“模型直接拿文件”的错觉 -->
+            <div class="isolation-barrier" aria-label="职责隔离带：模型不直接接触文件">
+              <span class="isolation-pill">
+                <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+                  <path d="M9 12h6" />
+                </svg>
+                <span>职责隔离带 · 模型不直接接触文件</span>
+              </span>
+            </div>
+
+            <!-- 下方：读取工具 + 工作空间（工程底盘，相邻协作） -->
+            <div class="tool-workspace-floor" id="toolWorkspaceFloor">
+              <div class="floor-deck-label">
+                <span>下层本地文件坞 · 仅在应用调度后触达</span>
+              </div>
+              <div class="floor-nodes">
+                <article class="role-node role-node-tool" id="nodeTool" data-role="tool">
+                  <div class="node-cap node-cap-tool">
+                    <span class="node-cap-label">执行工具</span>
+                    <span class="node-role-badge" id="badgeTool" hidden></span>
+                  </div>
+                  <div class="node-body">
+                    <div class="node-header">
+                      <div class="node-icon-box" aria-hidden="true">
+                        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                          <path d="M14 2v6h6" />
+                          <path d="M9 15h6" />
+                        </svg>
+                      </div>
+                      <div class="node-title-wrap">
+                        <h2 class="node-title">读取工具</h2>
+                        <span class="node-tag" id="toolRoleTag">受应用调度</span>
+                      </div>
+                    </div>
+                    <p class="node-desc">受应用调度后接触工作空间，返回获准片段或受控错误。</p>
+                  </div>
+                  <span class="port port-left" id="portToolLeft" aria-hidden="true"></span>
+                  <span class="port port-right" id="portToolRight" aria-hidden="true"></span>
+                </article>
+
+                <article class="role-node role-node-workspace" id="nodeWorkspace" data-role="workspace">
+                  <div class="node-cap node-cap-workspace">
+                    <span class="node-cap-label">本地文件边界</span>
+                    <span class="node-role-badge" id="badgeWorkspace" hidden></span>
+                  </div>
+                  <div class="node-body">
+                    <div class="node-header">
+                      <div class="node-icon-box" aria-hidden="true">
+                        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+                        </svg>
+                      </div>
+                      <div class="node-title-wrap">
+                        <h2 class="node-title">工作空间</h2>
+                        <span class="node-tag">受控文档区</span>
+                      </div>
+                    </div>
+                    <div class="file-chip" id="workspaceFileChip">
+                      <div class="file-chip-main">
+                        <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                          <path d="M14 2v6h6" />
+                        </svg>
+                        <span id="workspaceFileLabel">课程安排表</span>
+                      </div>
+                      <span class="file-chip-seal" id="workspaceFileSeal">待触达</span>
+                    </div>
+                  </div>
+                  <span class="port port-left" id="portWorkspaceLeft" aria-hidden="true"></span>
+                </article>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 简洁非颜色图例（1280×720 自动收起以让位主字号） -->
+        <div class="stage-legend" aria-hidden="true">
+          <span class="legend-item"><span class="legend-swatch"></span>静态职责</span>
+          <span class="legend-item"><span class="legend-swatch req"></span>虚线+空心环：请求读取</span>
+          <span class="legend-item"><span class="legend-swatch ok"></span>实线+印章：读取成功</span>
+          <span class="legend-item"><span class="legend-swatch fail"></span>断轨+八角叉：读取失败</span>
+        </div>
+
+        <!-- 未授权 / 已清空安全遮罩（仅在未授权或主动停止清空时显示） -->
+        <div class="stage-empty-veil" id="stageEmptyVeil" hidden>
+          <div class="empty-card" id="emptyCard" role="status" aria-live="polite">
+            <h2 class="empty-card-title" id="emptyCardTitle">已停止展示并清空画面</h2>
+            <p class="empty-card-body" id="emptyCardBody">已清除旧会话内容、详情面板、选中标记与缓存。停止展示不会取消或影响 DSH 原任务。</p>
+            <div class="empty-card-meta" id="emptyCardMeta">等待教师重新选定专用教学会话并确认展示范围。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧：原位依据透视面板（展开时与五区并排，不遮挡主图） -->
+      <aside class="evidence-panel" id="evidencePanel" data-tone="neutral" aria-label="交接依据与会话变化详情" hidden>
+        <div class="evidence-ribbon" aria-hidden="true"></div>
+        <div class="evidence-inner">
+          <div class="evidence-header">
+            <div class="evidence-provenance">
+              <h2 class="evidence-call-title" id="evidenceCallTitle"></h2>
+              <span class="evidence-subline" id="evidenceSubline"></span>
+            </div>
+            <button type="button" class="evidence-close-btn" id="btnCloseEvidence">
+              <svg class="od-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+              <span>收起</span>
+            </button>
+          </div>
+
+          <!-- 获准原文 / 受控错误 / 尚未返回 -->
+          <div class="quote-box evidence-stagger-1" id="evidenceQuoteBox" data-tone="neutral">
+            <span class="quote-label" id="evidenceQuoteLabel"></span>
+            <p class="quote-verbatim" id="evidenceQuoteText" hidden></p>
+            <p class="quote-note" id="evidenceQuoteNote"></p>
+          </div>
+
+          <!-- 同次运行会话变化三段事实（仅存在可比两端时显示） -->
+          <div class="diff-section evidence-stagger-2" id="evidenceDiffSection" hidden>
+            <h3 class="diff-heading">比较对象：本次工具结果在会话中的变化</h3>
+            <div class="fact-table">
+              <div class="fact-row">
+                <span class="fact-key">提出请求时</span>
+                <span class="fact-val" id="diffBeforeVal"></span>
+              </div>
+              <div class="fact-row is-added">
+                <span class="fact-key">工具返回后</span>
+                <span class="fact-val" id="diffAfterVal"></span>
+              </div>
+              <div class="fact-row is-unknown">
+                <span class="fact-key">仍不能确定</span>
+                <span class="fact-val" id="diffUnknownVal"></span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 无可比证据时的边界说明（绝不绘制空白对比框） -->
+          <div class="boundary-note evidence-stagger-3" id="evidenceBoundaryNote" hidden></div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- 4. 底缘交接短记录时间轨（每次关键交接留独立可选位置，含 3ms 连发） -->
+    <footer class="record-strip" aria-label="关键交接短记录">
+      <div class="record-strip-label">
+        <span class="record-strip-title">交接短记录</span>
+        <span class="record-strip-hint">点击固定 · 再点可重播动效</span>
+      </div>
+      <div class="record-rail" id="recordRail" role="listbox" aria-label="本轮交接记录列表">
+        <span class="record-empty-hint" id="recordEmptyHint">当前会话暂无交接记录，等待新任务开始。</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ======================================================================
+       投影外评审模拟推进器（默认折叠收起，不属于产品正式功能，绝不泄题）
+       ====================================================================== -->
+  <button type="button" class="reviewer-edge-trigger" id="btnOpenReviewer" aria-expanded="false" aria-controls="reviewerDrawer">
+    <span>评审模拟</span>
+  </button>
+
+  <aside class="reviewer-drawer" id="reviewerDrawer" aria-label="投影外评审模拟推进器" hidden>
+    <div class="reviewer-head">
+      <div>
+        <h2 class="reviewer-title">投影外评审模拟推进器</h2>
+        <p class="reviewer-subtitle">仅用于离线验收与动效演示 · 正式版不内置此面板</p>
+      </div>
+      <button type="button" class="reviewer-close" id="btnCloseReviewer">收起</button>
+    </div>
+
+    <div class="reviewer-body">
+      <div class="rev-viewport-note" id="revViewportInfo">当前视口：检测中…</div>
+
+      <!-- 动效与慢速连续演示（一次性观赏视觉引导与叙事动效） -->
+      <section class="rev-group">
+        <h3 class="rev-group-title">教学动效与慢速连续演示</h3>
+        <div class="rev-grid-2">
+          <button type="button" class="rev-btn is-accent" id="revAutoDemoA">
+            <span>慢速演示：样例 A（成功）</span>
+            <span class="rev-btn-sub">自动推进全流程并展开依据</span>
+          </button>
+          <button type="button" class="rev-btn is-accent" id="revAutoDemoB">
+            <span>慢速演示：样例 B（失败）</span>
+            <span class="rev-btn-sub">观察两次断轨受阻与结束</span>
+          </button>
+          <button type="button" class="rev-btn" id="revReplayMotion">
+            <span>重播当前交接动效 (R)</span>
+            <span class="rev-btn-sub">重复演示抽线、信标与落槽</span>
+          </button>
+          <button type="button" class="rev-btn" id="revStopDemo" disabled>
+            <span>停止连续演示</span>
+            <span class="rev-btn-sub" id="revDemoStatus">当前未在自动播放</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 六种关键画面快捷直达（规格书第 9 节） -->
+      <section class="rev-group">
+        <h3 class="rev-group-title">六种关键画面直达（第 9 节走查）</h3>
+        <div class="rev-grid-2">
+          <button type="button" class="rev-btn" data-preset="screen_default">
+            <span>① 默认待展示</span>
+            <span class="rev-btn-sub">静态职责，无历史记录</span>
+          </button>
+          <button type="button" class="rev-btn" data-preset="screen_pinned_req">
+            <span>② 固定请求瞬间</span>
+            <span class="rev-btn-sub">A 结束后回看 #9 不泄题</span>
+          </button>
+          <button type="button" class="rev-btn" data-preset="screen_success_open">
+            <span>③ 成功并展开依据</span>
+            <span class="rev-btn-sub">A #10 原文与三段变化</span>
+          </button>
+          <button type="button" class="rev-btn" data-preset="screen_second_fail">
+            <span>④ 第二次失败与结束</span>
+            <span class="rev-btn-sub">B 两次失败均可独立查</span>
+          </button>
+          <button type="button" class="rev-btn" data-preset="screen_interrupted">
+            <span>⑤ 观测中断缺口</span>
+            <span class="rev-btn-sub">保留可信片段，禁追现场</span>
+          </button>
+          <button type="button" class="rev-btn" data-preset="screen_cleared">
+            <span>⑥ 停止展示 / 清空</span>
+            <span class="rev-btn-sub">安全归零，阻断旧缓存</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 必做教学样例推进（规格书第 4 节） -->
+      <section class="rev-group">
+        <h3 class="rev-group-title">必做样例演练（T01–T03 / T07）</h3>
+        <div class="rev-grid-2">
+          <button type="button" class="rev-btn is-primary" id="revLoadNoTool">
+            <span>装载：② 无工具对照</span>
+            <span class="rev-btn-sub">工具路径全程保持安静</span>
+          </button>
+          <button type="button" class="rev-btn is-primary" id="revLoadGroupA">
+            <span>装载：样例 A（成功路径）</span>
+            <span class="rev-btn-sub">中性别名，从头演练</span>
+          </button>
+          <button type="button" class="rev-btn is-primary" id="revLoadGroupB">
+            <span>装载：样例 B（失败路径）</span>
+            <span class="rev-btn-sub">中性别名，从头演练</span>
+          </button>
+          <button type="button" class="rev-btn" id="revStepNext">
+            <span>单步注入下一事件</span>
+            <span class="rev-btn-sub" id="revQueueStatus">当前队列：待装载</span>
+          </button>
+        </div>
+        <div class="rev-grid-2">
+          <button type="button" class="rev-btn" id="revBurstA">
+            <span>3 毫秒连发：A 快速结束</span>
+            <span class="rev-btn-sub">#9/#10 间隔 3ms 不漏记</span>
+          </button>
+          <button type="button" class="rev-btn" id="revInjectBFails">
+            <span>注入 B 剩余失败与结束</span>
+            <span class="rev-btn-sub">验证固定 #9 时不跳不泄题</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 异常与安全边界注入（规格书第 6 节 / T04–T06） -->
+      <section class="rev-group">
+        <h3 class="rev-group-title">异常与安全边界注入（T04–T06）</h3>
+        <div class="rev-grid-2">
+          <button type="button" class="rev-btn" id="revEndNoResult">
+            <span>结束但缺返回</span>
+            <span class="rev-btn-sub">本轮已结束，未见返回</span>
+          </button>
+          <button type="button" class="rev-btn" id="revOrphan">
+            <span>乱序 / 孤立返回</span>
+            <span class="rev-btn-sub">不连线、不展示正文</span>
+          </button>
+          <button type="button" class="rev-btn" id="revDuplicate">
+            <span>重复事件注入</span>
+            <span class="rev-btn-sub">验证幂等去重不增计数</span>
+          </button>
+          <button type="button" class="rev-btn" id="revParallel">
+            <span>并行两次调用（反序返）</span>
+            <span class="rev-btn-sub">按编号配对不串线</span>
+          </button>
+          <button type="button" class="rev-btn is-warn" id="revConflict">
+            <span>注入归属冲突修正</span>
+            <span class="rev-btn-sub">证据修正撤下已固定正文</span>
+          </button>
+          <button type="button" class="rev-btn" id="revCancelTurn">
+            <span>本轮已取消</span>
+            <span class="rev-btn-sub">确证取消，不编造原因</span>
+          </button>
+          <button type="button" class="rev-btn is-warn" id="revDisconnect">
+            <span>注入断联 / 记录缺口</span>
+            <span class="rev-btn-sub">停止接收，禁夸大追上</span>
+          </button>
+          <button type="button" class="rev-btn is-warn" id="revRevokeLate">
+            <span>授权失效 + 切新会话 + 迟到注入</span>
+            <span class="rev-btn-sub">验证旧 A 原文零闪回</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 成功但无获准片段（4 种可见性独立校验） -->
+      <section class="rev-group">
+        <h3 class="rev-group-title">成功但无获准片段（4 种可见性）</h3>
+        <div class="rev-grid-2">
+          <button type="button" class="rev-btn" data-vis="hidden">
+            <span>成功 · 内容已隐藏</span>
+            <span class="rev-btn-sub">保留成功，不补课程</span>
+          </button>
+          <button type="button" class="rev-btn" data-vis="truncated">
+            <span>成功 · 内容截断</span>
+            <span class="rev-btn-sub">保留成功，不补课程</span>
+          </button>
+          <button type="button" class="rev-btn" data-vis="unknown">
+            <span>成功 · 可见性未知</span>
+            <span class="rev-btn-sub">不宣称为空</span>
+          </button>
+          <button type="button" class="rev-btn" data-vis="empty">
+            <span>成功 · 确证为空</span>
+            <span class="rev-btn-sub">仅确证为空时宣称</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- T05 视觉无障碍预检开关 -->
+      <section class="rev-group">
+        <h3 class="rev-group-title">T05 教室投影预检开关</h3>
+        <div class="rev-grid-2">
+          <button type="button" class="rev-btn" id="revToggleGray" aria-pressed="false">
+            <span>去色预览（灰度）</span>
+            <span class="rev-btn-sub">验证无色差可辨识</span>
+          </button>
+          <button type="button" class="rev-btn" id="revToggleMotion" aria-pressed="false">
+            <span>关闭动效</span>
+            <span class="rev-btn-sub">验证静态完全可辨识</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 评审观测反馈日志（仅在投影外可见） -->
+      <section class="rev-group">
+        <h3 class="rev-group-title">评审操作回执（投影不可见）</h3>
+        <div class="rev-log" id="revLog">已就绪：当前处于「① 待展示（已选定教学会话 · 01）」。</div>
+      </section>
+    </div>
+  </aside>
+
+  <script src="./scenarios.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

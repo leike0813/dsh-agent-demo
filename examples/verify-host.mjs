@@ -1,16 +1,22 @@
-// Windows Desktop: synthetic notifications by default. Only --live forwards a credential.
+// Windows Desktop: real isolated Store, controlled events, no port or model by default.
+// Only --live forwards a credential.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, constants, existsSync, mkdirSync, mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { runInNewContext } from 'node:vm'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import manifest from '../probe/package.json' with { type: 'json' }
+import { tap } from '../probe/context.mjs'
 import { credential, plugins, runTrial, schedule } from './trial.mjs'
 
 const profile = 'teaching-check'
 const entry = 'include:teaching-probe'
+const target = 'teaching-a', other = 'teaching-b'
 const [mode, material, variant = 'on'] = process.argv.slice(2)
 const live = mode === '--live', trial = live || mode === '--preflight'
 if (trial) {
@@ -19,7 +25,7 @@ if (trial) {
   if (live) assert.ok(process.env[credential]?.trim(), '缺少指定端点的环境变量')
 }
 
-function launch() {
+function launch(loop = false) {
   const exe = resolve((trial ? undefined : mode) ?? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'))
   assert.ok(existsSync(exe), '需要本机 DSH Desktop 可执行文件')
   assert.equal(manifest.name, '@local/teaching-probe')
@@ -36,11 +42,13 @@ function launch() {
     mkdirSync(join(pkg, 'locale'), { recursive: true })
     for (const f of files) copyFileSync(new URL('../probe/' + f, import.meta.url), join(pkg, f), constants.COPYFILE_EXCL)
     writeFileSync(overlay, JSON.stringify([{ insert: [
+      ...trial || loop ? [] : [{ id: 'jsonl', name: '@deepseek-ai/dsh-session-persistence-jsonl',
+        config: { root: join(root, 'logs'), compression: 'none' } }],
       { id: 'data', name: '@deepseek-ai/dsh-session-data-persisted' },
       { id: 'session', name: '@deepseek-ai/dsh-session-store' },
-      ...trial ? plugins(material) : [],
+      ...trial ? plugins(material) : loop ? plugins('control').filter(row => row.id !== 'llm-pi-ai') : [],
     ] }]), { flag: 'wx' })
-    const child = spawnSync(exe, [import.meta.filename, ...trial ? [mode, material, variant] : []], {
+    const child = spawnSync(exe, [import.meta.filename, ...trial ? [mode, material, variant] : loop ? ['--loop'] : []], {
       cwd: work, encoding: 'utf8', timeout: live ? 90000 : 30000,
       env: { SystemRoot: process.env.SystemRoot, ELECTRON_RUN_AS_NODE: '1',
         ...live ? { [credential]: process.env[credential] } : {},
@@ -51,13 +59,26 @@ function launch() {
     const report = child.stdout.split(/\r?\n/).find(s => s.startsWith('TRIAL '))
     if (trial && report) console.log(report)
     if (child.status !== 0 || !child.stdout.includes('HOST_OK')) {
-      const location = child.stderr.match(/(?:verify-host|trial)\.mjs:\d+:\d+/g)?.join(' ')
+      const installed = child.stdout.match(/^DSH_VERSION ([\w.+-]+)\r?$/m)?.[1]
+      if (installed) throw Error(`Desktop 版本不匹配：已安装 ${installed}，插件要求 ${manifest.engines.dsh}`)
+      const location = child.stderr.match(/(?:verify-host|verify-rpc|trial)\.mjs:\d+:\d+/g)?.join(' ')
+      const diagnosis = child.stdout.match(/^CHECK (first|second|retry) (\d+) (\d+) (\d+) (\d+)$/m)
+      if (diagnosis) console.log('隔离断言：阶段、请求数、片段数、缺口类别码、停止标记', ...diagnosis.slice(1))
       throw Error(`隔离 Host 未通过：${location ?? '请检查 Desktop 安装和版本'}`)
     }
     if (trial) assert.ok(report)
-    else console.log('DSH', manifest.engines.dsh, '隔离 Host 通过（合成事件）：加载、绑定、读取、切换、撤权、停用、重载、关闭。')
+    else if (loop) console.log('隔离 Agent 循环通过：本地适配器、双会话、同文续问、辅助请求、重试、异常、取消及观察开关对照。')
+    else console.log('DSH', manifest.engines.dsh, '隔离 Host 通过（真实会话、合成事件、进程内传输替身）：注册 RPC、等待、隔离、请求与返回、撤权和重载。')
   } finally {
     // Only named artifacts under our fresh directory. Unexpected files prevent removal.
+    const logs = join(root, 'logs'), project = join(logs, '_no-cwd')
+    for (const id of [target, other]) {
+      const folder = join(project, id), file = join(folder, 'session.v4.jsonl')
+      if (existsSync(file)) unlinkSync(file)
+      if (existsSync(folder)) rmdirSync(folder)
+    }
+    if (existsSync(project)) rmdirSync(project)
+    if (existsSync(logs)) rmdirSync(logs)
     const cache = join(root, 'node-addon-native-custom-loader', 'native-cache',
       'node-addon-require-builtin-win32-x64-msvc', '0.1.10', 'win32-x64-msvc')
     const addon = join(cache, 'win32-x64-msvc-napi-v9.node')
@@ -77,75 +98,201 @@ function launch() {
   }
 }
 
-async function check(ctx) {
-  const { call, result, lines } = await import('./events.mjs')
-  const listeners = () => ctx.events.dispatch('emit', ['session/event']).length
-  const baseline = listeners() // Compared again with the entry disabled below.
-  const count = () => listeners() - baseline
-  const controls = () => ctx.loader.resolve(entry).moduleNamespace.controller()
-  const api = controls()
-  assert.ok(api)
-  assert.equal(api.snapshot(), null)
-  assert.equal(ctx.get('sessionPersistence'), undefined)
+async function check(ctx, load) {
+  const { verifyRpc } = await import('./verify-rpc.mjs')
+  const { installConnection } = await load('dsh-client-connection/client')
   const resources = new AsyncDisposableStack()
-  async function create(id) {
-    const data = await ctx.sessionData.create(id)
-    resources.defer(() => data.close())
-    const session = ctx.sessions.prepare(data, { mode: 'create' })
+  async function activate(id, restore = false, stack = resources) {
+    const data = restore ? await ctx.sessionData.open(id, { mode: 'write' }) : await ctx.sessionData.create(id)
+    stack.defer(() => data.close())
+    const session = ctx.sessions.prepare(data, { mode: restore ? 'restore' : 'create' })
     assert.equal(session.id, id)
-    assert.equal(session.seq, 0)
     await data.flush()
-    resources.defer(ctx.sessions.enter(session))
+    stack.defer(ctx.sessions.enter(session))
     ctx.sessions.announce(session)
     return session
   }
   try {
-    const a = await create('teaching-a'), b = await create('teaching-b')
-    a.append('turn/start', { turn: 1 })
-    assert.ok(api.authorize(a, 'A'))
-    assert.equal(api.snapshot().source, '模拟')
-    assert.equal(count(), 1)
-    b.append('turn/start', { turn: 1 })
-    assert.equal(api.snapshot().records.length, 0)
-    a.append('tool/call', call(a.seq).data)
-    assert.equal(api.snapshot().actions[0]?.status, '已请求')
-    a.append('tool/result', result(a.seq).data, { surfaceOp: 'append' })
-    assert.ok(api.snapshot().records[1]?.text === lines[1])
-    assert.ok(Object.isFrozen(api.snapshot().records[1]))
-    assert.ok(api.authorize(b, 'B'))
-    assert.equal(count(), 1)
-    a.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    assert.equal(api.snapshot().records.length, 0)
-    api.revoke()
-    assert.equal(count(), 0)
-    b.append('step/start', { turn: 1, step: 1 })
-    assert.equal(api.snapshot(), null)
-    assert.ok(api.authorize(b, 'B'))
-    assert.equal(api.snapshot().records.length, 0)
-    b.append('step/end', { turn: 1, step: 1 })
-    assert.equal(api.snapshot().records.length, 1)
-    await ctx.loader.update(entry, { disabled: true })
-    await ctx.loader.await()
-    assert.equal(count(), 0)
-    assert.equal(api.snapshot(), null)
-    b.append('step/start', { turn: 1, step: 2 })
-    b.append('step/end', { turn: 1, step: 2 })
-    await ctx.loader.update(entry, { disabled: false })
-    await ctx.loader.await()
-    const fresh = controls()
-    assert.ok(fresh && fresh !== api)
-    assert.equal(api.authorize(a, 'A'), false)
-    assert.equal(fresh.snapshot(), null)
-    assert.equal(count(), 0)
-    assert.ok(fresh.authorize(b, 'B'))
-    assert.equal(count(), 1)
-    const last = b.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    assert.deepEqual(fresh.snapshot().records.map(r => r.seq), [last.seq])
-    fresh.revoke()
-    assert.equal(count(), 0)
+    // Close the original writer: the target has real history but no live Session.
+    const history = new AsyncDisposableStack()
+    try {
+      const prior = await activate(target, false, history)
+      prior.append('turn/start', { turn: 1 })
+      prior.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    } finally { await history.disposeAsync() }
+    const cold = await ctx.sessionData.open(target, { mode: 'read' })
+    assert.equal(cold.header.id, target)
+    assert.ok(Number.isSafeInteger(cold.header.createdAt))
+    assert.equal(cold.seq, 2)
+    assert.equal(cold.persistedEventCount, cold.seq)
+    assert.ok(!ctx.sessions.get(target))
+    const b = await activate(other)
+    await verifyRpc(ctx, installConnection, entry, b, target, async () => {
+      const session = await activate(target, true)
+      assert.equal(session.header.createdAt, cold.header.createdAt)
+      assert.equal(session.firstLiveSeq, cold.seq) // restore may add its own end-seed marker
+      return session
+    })
   } finally {
     await resources.disposeAsync()
   }
+}
+
+// No provider plugin, credentials or session persistence in this process. Only
+// the adapter sees the controlled text; the witness compares object identities.
+async function checkLoop(ctx, load) {
+  const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await load('dsh-llm')
+  const { installConnection } = await load('dsh-client-connection/client')
+  const { transport } = await import('./verify-rpc.mjs')
+  const send = await transport(ctx, installConnection)
+  // Exercise the same non-DOM validation, timeline and selection used by the board.
+  const { validate, timeline, focus } = runInNewContext(
+    await readFile(new URL('../probe/client.js', import.meta.url), 'utf8'), { TextEncoder })
+  const content = { version: 1, dialogue: true, context: true, materials: [] }
+  const mixed = '文件 C:\\Demo\\PRIVATE.csv，强度 32.6 MPa，提高 12.4%。'
+  const modules = [...ctx.loader.entries()].filter(e => e.options.name === '@deepseek-ai/dsh-llm')
+  assert.equal(modules.length, 1)
+  assert.ok(modules[0].moduleNamespace.isAgentLoopRequest === isAgentLoopRequest)
+  assert.equal(ctx.get('sessionPersistence'), undefined)
+  const agentOptions = { provider: 'local-test', model: 'fixture' }
+  const question = () => createUserMessage({ source: { kind: 'user-rpc' }, content: [{ type: 'text', text: '六加三等于几？' }] })
+  async function run(setting) {
+    const stack = new AsyncDisposableStack()
+    const inputs = [], ends = [], replies = [], frames = [], observations = []
+    let operation, retry, faults = 0, binding
+    class Local extends LlmAdapter {
+      async *stream(options) {
+        inputs.push([operation, options.provider, options.model, options.messages.map(m => [m.role, m.content]), options.tools])
+        if (operation === 'failure' || retry) throw Error('controlled failure')
+        if (operation === 'cancel') {
+          a.cancel({ kind: 'user' })
+          options.signal.throwIfAborted()
+        }
+        const text = operation === 'retry' ? mixed : '9'
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    async function create() {
+      const handle = await ctx.agents.create({ sessionId: randomUUID(), agentOptions, setup(scope) {
+        scope.on('agent/request-finish', async (_, next) => {
+          if (!retry) return next()
+          retry = false
+          return { kind: 'retry' }
+        })
+      } })
+      stack.defer(() => handle.dispose())
+      return handle.agent
+    }
+    let a
+    try {
+      if (setting === 'runtime') stack.defer(ctx.systemPrompt.context({ name: 'local-check', order: 1, text: 'PRIVATE', required: true }))
+      stack.defer(ctx.llm.registerAdapter([agentOptions.provider], new Local()))
+      a = await create()
+      const b = await create(), owner = a.session, known = new WeakMap()
+      let position
+      stack.defer(ctx.on('session/event', (session, { type, data, seq }) => {
+        if (session !== owner) return
+        if (type === 'step/start') position = data
+        if (type === 'step/end') position = binding = undefined
+        if (type === 'turn/end') ends.push(data.reason.kind)
+        if (type === 'user/message') known.set(data, seq)
+        if (type === 'assistant/message') {
+          known.set(data.message, seq)
+          replies.push(data.message.content)
+        }
+        if (type === 'assistant/message' || type === 'assistant/attempt') frames.push(data.stream.map(x => x.type))
+      }))
+      if (setting !== 'off') {
+        const failed = () => faults++
+        stack.defer(ctx.on('agent/request', tap(({ agent, turn, step, signal }) => {
+          if (agent.session === owner && turn === position?.turn && step === position.step) binding = signal
+        }, failed)))
+        stack.defer(ctx.on('llm/stream', tap(options => {
+          if (!isAgentLoopRequest(options) || options.sessionId !== owner.id || ctx.sessions.get(owner.id) !== owner ||
+              !binding || binding !== options.signal) return
+          binding = undefined
+          if (setting === 'fault') throw Error('observation')
+          observations.push(options.messages.filter(m => m.role === 'user' && m.source?.kind === 'user-rpc' || m.role === 'assistant').map(m => known.get(m)))
+        }, failed)))
+      }
+      const listeners = () => ['agent/request', 'llm/stream'].map(name => ctx.events.dispatch('waterfall', [name]).length)
+      const initial = listeners()
+      let lease, revision
+      if (setting === 'on' || setting === 'runtime') {
+        const input = { sessionId: owner.id, content }
+        await send('prepare', { ...input, allowApprovedLine: false }, 'teaching/closed')
+        await send('prepare', { ...input, content: { ...content, version: 2 } }, 'teaching/closed')
+        lease = await send('prepare', input)
+        assert.deepEqual(listeners(), initial)
+        const state = await send('start', lease)
+        revision = state.revision
+        assert.equal(state.view.version, 1)
+        assert.deepEqual(listeners(), initial.map(n => n + 1))
+      }
+      for (operation of ['first', 'other', 'aux', 'second', 'retry', 'failure', 'cancel']) {
+        if (operation === 'aux') {
+          const chunks = await Array.fromAsync(ctx.llm.stream({ ...agentOptions, sessionId: owner.id, messages: [question()] }))
+          assert.equal(chunks.at(-1).reason.kind, 'stop')
+          continue
+        }
+        retry = operation === 'retry'
+        const agent = operation === 'other' ? b : a
+        agent.followup(question())
+        await agent.whenIdle()
+        if (lease && ['first', 'second', 'retry'].includes(operation)) {
+          const state = await send('watch', { ...lease, revision })
+          revision = state.revision
+          const { requests, fragments, gaps } = state.view
+          if (gaps.length) console.log('CHECK', operation, requests.length, fragments.length,
+            1 + ['容量已满', '观测中断', '调用冲突', '记录不完整'].indexOf(gaps[0]), Number(state.view.stopped))
+          assert.deepEqual(gaps, [])
+          assert.equal(requests.length, { first: 1, second: 2, retry: 4 }[operation])
+          await validate(state.view, content)
+          const current = focus(timeline(state.view))
+          assert.equal(current.prompt.text, '六加三等于几？')
+          if (operation !== 'retry') assert.equal(current.answer.text, '9')
+          if (operation === 'second') {
+            const environment = requests[1].parts.filter(p => p.source === '运行上下文')
+            assert.equal(environment.length > 0, setting === 'runtime')
+            assert.ok(environment.every(p => p.fragmentId === undefined && p.seq === undefined))
+            assert.deepEqual(fragments.map(f => f.text), ['六加三等于几？', '9', '六加三等于几？', '9'])
+            assert.deepEqual(requests[1].parts.filter(p => p.fragmentId !== undefined).map(p => p.fragmentId), observations[1])
+            assert.equal(requests[1].delta?.added.length, 2)
+          }
+          if (operation === 'retry') {
+            assert.equal(requests.at(-1).delta, undefined)
+            assert.ok(replies.at(-1).some(block => block.text === mixed))
+            assert.ok(current.answer.partial && current.answer.text.includes('32.6 MPa') && current.answer.text.includes('12.4%'))
+            assert.doesNotMatch(current.answer.text, /Demo|PRIVATE|\.csv/)
+          }
+        }
+      }
+      if (lease) {
+        await send('stop', lease)
+        assert.deepEqual(listeners(), initial)
+        await send('watch', { ...lease, revision }, 'teaching/closed')
+      }
+      assert.deepEqual(ends, ['completed', 'completed', 'completed', 'error', 'aborted'])
+      assert.equal(inputs.length, 8)
+      assert.equal(replies.length, 3)
+      assert.equal(faults, setting === 'fault' ? 6 : 0)
+      if (setting === 'on') {
+        assert.equal(observations.length, 6)
+        const [first, second, before, after] = observations
+        assert.equal(first.length, 1)
+        assert.equal(second.length, 3)
+        assert.ok(second.every(Number.isSafeInteger) && new Set(second).size === 3 && second[0] === first[0])
+        assert.deepEqual(before, after)
+      }
+      return { inputs, ends, replies, frames }
+    } finally { await stack.disposeAsync() }
+  }
+  const baseline = await run('off')
+  for (const setting of ['on', 'fault']) assert.deepEqual(await run(setting), baseline)
+  await run('runtime')
 }
 
 async function verify() {
@@ -155,7 +302,11 @@ async function verify() {
   assert.equal(process.env.DSH_PROFILE_DIR, dir)
   const anchor = join(dirname(process.execPath), 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json')
   const req = createRequire(anchor)
-  assert.equal(req(anchor).version, manifest.engines.dsh)
+  const installed = req(anchor).version
+  if (installed !== manifest.engines.dsh) {
+    console.log('DSH_VERSION', installed)
+    throw Error('Desktop 版本不匹配')
+  }
   const load = name => import(pathToFileURL(req.resolve('@deepseek-ai/' + name)))
   const { initProfile, resolveProfileDir } = await load('dsh-app-boot')
   const { createLaunchEnvironmentSnapshot } = await load('dsh-launch-environment')
@@ -168,12 +319,18 @@ async function verify() {
   const { ctx, shutdown } = await runProfile({ profile, args: [], patchFiles: [join(root, 'sessions.yml')], environment })
   try {
     if (trial) await runTrial({ ctx, load, entry, live, material, variant })
-    else await check(ctx)
+    else if (mode === '--loop') await checkLoop(ctx, load)
+    else await check(ctx, load)
   } finally {
     await shutdown.shutdown(0)
   }
   console.log('HOST_OK')
 }
 
-if (process.versions.electron) await verify()
-else launch()
+if (import.meta.main) {
+  if (process.versions.electron) await verify()
+  else {
+    launch()
+    if (!trial) launch(true)
+  }
+}

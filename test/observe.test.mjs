@@ -1,10 +1,88 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { observe } from '../probe/observe.mjs'
+import { createHash } from 'node:crypto'
 import { lines, text, event, call, result, end } from '../examples/events.mjs'
 
 const session = { id: 'PRIVATE-session', seq: 0 }
 const trap = () => { throw Error('PRIVATE') }
+const prompt = text => event(0, 'user/message', { role: 'user', source: { kind: 'user-rpc' }, content: [{ type: 'text', text }] })
+const answer = (seq, text) => event(seq, 'assistant/message', { message: { role: 'assistant', source: { kind: 'model' },
+  content: [{ type: 'reasoning', get text() { return trap() } }, { type: 'text', text }] } })
+
+test('公开问答保留专业术语、数量和公式，不读取私有段', () => {
+  for (const [q, a] of [['七加四等于几？', '11'], ['试件 123456，如何求应力？', 'σ = F/A = 32.6 MPa\n提高了 12.4%。']]) {
+    const scope = observe(session, 'control', true, { dialogue: true })
+    scope.accept(session, prompt(q)); scope.accept(session, answer(1, a))
+    assert.deepEqual(scope.snapshot().records.map(r => r.fragment.text), [q, a])
+    assert.deepEqual(scope.snapshot().gaps, [])
+  }
+})
+
+test('同条公开消息跨块脱敏后才裁切；附件、未知字段和推理不取值', () => {
+  const scope = observe(session, 'control', true, { dialogue: true })
+  const split = prompt('复核 api_ke')
+  split.data.content.push({ type: 'text', text: 'y=PRIVATE，结果 32.6 MPa' },
+    { type: 'image', get data() { return trap() } }, { type: 'text', hidden: true, get text() { return trap() } })
+  scope.accept(session, split)
+  scope.accept(session, answer(1, '好'.repeat(500) + ' https://private.invalid/path'))
+  const { records, gaps } = scope.snapshot()
+  assert.deepEqual(gaps, [])
+  assert.ok(records.every(r => r.fragment.partial))
+  assert.match(records[0].fragment.text, /32\.6 MPa/)
+  assert.doesNotMatch(JSON.stringify(records), /private|https?:/i)
+})
+
+test('历史、未展示的消息和运行环境不封锁普通回答，独立数字不拼接', () => {
+  for (const hidden of ['prior', 'user', 'runtime', 'malformed']) {
+    const owner = { ...session, seq: hidden === 'prior' ? 1 : 0, get surface() { return trap() } }
+    const scope = observe(owner, 'control', true, { dialogue: true })
+    if (hidden === 'user') scope.accept(owner, prompt('过长'.repeat(18000)))
+    if (hidden === 'malformed') {
+      const input = prompt('')
+      input.data.content = [{ type: 'text', get text() { return trap() } }]
+      scope.accept(owner, input)
+    }
+    if (hidden === 'runtime') scope.accept(owner, { seq: 0, type: 'user/message', data: {
+      role: 'user', source: { kind: 'runtime-context' }, get content() { return trap() } } })
+    scope.accept(owner, { ...prompt('上一轮结果是多少？'), seq: 1 })
+    scope.accept(owner, answer(2, '42'))
+    assert.equal(scope.snapshot().records.at(-1).fragment.text, '42')
+    assert.doesNotMatch(JSON.stringify(scope.snapshot()), /过长/)
+    assert.deepEqual(scope.snapshot().gaps, [])
+  }
+  const scope = observe(session, 'control', true, { dialogue: true })
+  scope.accept(session, prompt('123')); scope.accept(session, { ...prompt('456'), seq: 1 })
+  assert.deepEqual(scope.snapshot().records.map(r => r.fragment.text), ['123', '456'])
+  for (const source of [{ kind: 'latest-reminder' }, { kind: 'unknown' }, { kind: 'user-rpc', principal: 'other' }]) {
+    const run = observe(session, 'control', true, { dialogue: true })
+    run.accept(session, prompt('1 加 2？'))
+    run.accept(session, { type: 'user/message', seq: 1, data: { role: 'user', source, get content() { return trap() } } })
+    run.accept(session, answer(2, '3'))
+    assert.equal(run.snapshot().records.at(-1).fragment?.text, source.principal ? undefined : '3')
+    assert.deepEqual(run.snapshot().gaps, [])
+  }
+})
+
+test('材料按原行核验后脱敏；工具后总结独立显示，不证明成功，冲突撤回', () => {
+  const file_path = 'sample.txt', value = '压力 123456 Pa，路径 /home/PRIVATE/report.csv', alias = '实验记录'
+  const lines = new Map([[3, createHash('sha256').update(value).digest('hex')]])
+  const materials = new Map([[file_path, { alias, lines }]])
+  for (const body of [`3: ${value}`, `2: ${value}`, '3: PRIVATE', `3: ${value}\n3: PRIVATE`, null]) {
+    const scope = observe(session, 'control', true, { dialogue: true, materials })
+    for (const e of [prompt('请读取材料'), call(1, 'c', { file_path, offset: 3, limit: 1 }),
+      result(2, 'c', !body, body), answer(3, '按公式 σ = F/A 计算。')]) scope.accept(session, e)
+    const view = scope.snapshot()
+    assert.deepEqual(view.records[1].read, { alias, offset: 3, limit: 1 })
+    if (body === `3: ${value}`) assert.match(view.records[2].fragment.text, /^3: 压力 123456 Pa/)
+    else assert.equal(view.records[2].fragment, undefined)
+    if (!body) assert.equal(view.records[2].error, '文件未找到')
+    assert.doesNotMatch(JSON.stringify(view), /PRIVATE|sample|report/)
+    assert.match(view.records[3].fragment.text, /σ = F\/A/)
+    scope.accept(session, result(4, 'c'))
+    assert.doesNotMatch(JSON.stringify(scope.snapshot()), /压力|实验记录|公式/)
+  }
+})
 function run(...events) {
   const scope = observe(session, 'A')
   for (const e of events) scope.accept(session, e)
