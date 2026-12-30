@@ -50,30 +50,57 @@
     'interrupted', 'missingPendingResult', 'schedule', 'error', 'text', 'added'])
   const only = (value, ...keys) => !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(k => keys.includes(k))
   const aliasPattern = /^[\u4e00-\u9fff]{1,16}[0-9]{0,2}$/u
-  function choices(text) {
-    if (!text.trim()) return []
-    const rows = text.trim().split(/\n/)
-    if (rows.length > 8) return null
-    const allow = new Map()
-    for (const row of rows) {
-      const match = /^([^:：]+)[:：]([1-9]\d{0,5}(?:[,，][1-9]\d{0,5}){0,31})$/.exec(row.trim())
-      if (!match || !aliasPattern.test(match[1]) || allow.has(match[1])) return null
-      const lines = match[2].split(/[,，]/).map(Number)
-      if (new Set(lines).size !== lines.length) return null
-      allow.set(match[1], { alias: match[1], lines })
-    }
-    return [...allow.values()]
-  }
+  const workspacePermission = Object.freeze({ version: 3, dialogue: true, context: true, verifiedAdditions: true, workspace: true })
+  const paged = content => content?.version === 2 || content?.version === 3
   const positive = n => index(n) && n > 0
   const label = text => typeof text === 'string' && text.length > 0 && text.length <= 128 && !/[\x00-\x1f\x7f]/.test(text)
+  const operations = { read: '读取', write: '写入', create: '新建', edit: '修改', delete: '删除', move: '移动',
+    search: '搜索', list: '目录检索', hit: '命中', patch: '补丁' }
+  const outcomes = { pending: '待返回', ok: '成功', missing: '文件未找到', denied: '被拒绝', cancelled: '已取消',
+    failed: '失败', unknown: '未确认', skipped: '已跳过' }
+  function relativeName(name) {
+    if (name === '.') return true
+    if (typeof name !== 'string' || name.length > 240 || !name.isWellFormed()) return false
+    return name.split('/').every(component => {
+      const part = component.normalize('NFKC')
+      return part && part === part.trim() && !part.startsWith('.') && !part.endsWith('.') && part !== '~' &&
+        !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>:"/\\|?*]|%[\da-f]{2}/iu.test(part) &&
+        !/^(?:con|prn|aux|nul|conin\$|conout\$|com\d|lpt\d) *(?:\.|$)/iu.test(part)
+    })
+  }
+  function checkActivities(row, request, references) {
+    const asking = row.kind === 'tool_request', list = row.activities
+    if (!Array.isArray(list) || !list.length || list.length > 32 || !asking && !request?.activities) throw Error()
+    const replacements = new Map()
+    for (const item of list) {
+      if (!only(item, 'id', 'name', 'op', 'state', 'offset', 'limit', 'partial', 'body', 'replaces') ||
+          !positive(item.id) || item.name !== undefined && !relativeName(item.name) ||
+          typeof item.op !== 'string' || !Object.hasOwn(operations, item.op) ||
+          typeof item.state !== 'string' || !Object.hasOwn(outcomes, item.state) || asking !== (item.state === 'pending') ||
+          item.partial !== undefined && item.partial !== true || [item.offset, item.limit].some(n => n !== undefined && !positive(n))) throw Error()
+      if (item.body !== undefined) {
+        if (!item.name || item.state !== 'ok') throw Error()
+        checkBody(item.body, references)
+      }
+      const { replaces, id } = item
+      if (replaces === undefined) continue
+      if (asking || !positive(replaces) || replaces === id || !request?.activities?.some(a => a.id === replaces) ||
+          replacements.has(replaces) && replacements.get(replaces) !== id) throw Error()
+      replacements.set(replaces, id)
+    }
+  }
   const compactFields = new Map([
     ['compaction_start', []], ['compaction_summary', ['auxiliary']], ['compaction_end', ['failed']],
     ['compaction_prune', []], ['compaction_replaced', ['before', 'shadowed', 'omitted', 'cut', 'originals', 'body', 'quoted']]
   ])
-  function checkBody(body) {
+  function checkBody(body, references) {
     if (!only(body, 'id', 'pages', 'masked', 'truncated', 'quoted') || !positive(body.id) ||
         !positive(body.pages) || body.pages > 33 || typeof body.masked !== 'boolean' ||
         typeof body.truncated !== 'boolean' || body.quoted !== undefined && body.quoted !== true) throw Error()
+    if (!references) return
+    const known = references.get(body.id)
+    if (known && ['pages', 'masked', 'truncated', 'quoted'].some(field => known[field] !== body[field])) throw Error()
+    references.set(body.id, body)
   }
   function checkPage(body, page, value) {
     checkBody(body)
@@ -82,7 +109,7 @@
         typeof value.text !== 'string' || value.text.length > 4096) throw Error()
     return value.text
   }
-  function checkCompact(row) {
+  function checkCompact(row, references) {
     if (!only(row, 'kind', 'seq', 'ms', 'turn', 'visibility', 'compact', ...compactFields.get(row.kind)) ||
         !positive(row.compact) || [row.auxiliary, row.failed, row.cut, row.quoted].some(v => v !== undefined && v !== true)) throw Error()
     if (row.kind !== 'compaction_replaced') return
@@ -99,19 +126,21 @@
             !['user', 'assistant', 'system', 'developer', 'tool'].includes(item.role)) throw Error()
         if (item.body !== undefined) {
           if (item.role === 'tool') throw Error()
-          checkBody(item.body)
+          checkBody(item.body, references)
         }
       }
     }
   }
-  function validateContent(view, content) {
-    const rich = content.version === 2
+  function validateContent(view, content, references) {
+    const rich = paged(content), workspace = content.version === 3
+    if (workspace ? !only(content, ...Object.keys(workspacePermission)) ||
+        Object.entries(workspacePermission).some(([key, value]) => content[key] !== value) : content.workspace !== undefined) throw Error()
     if (view.version !== content.version || (rich ? typeof view.windowed !== 'boolean' || !content.context || !content.dialogue ||
         content.verifiedAdditions !== true : content.version !== 1) || !Array.isArray(view.fragments) || view.fragments.length > 128 ||
         !Array.isArray(view.requests) || view.requests.length > (content.context ? 32 : 0) ||
         (view.stopped || view.gaps.length) && (view.fragments.length || view.requests.length)) throw Error()
     const records = new Map(view.records.map(r => [r.seq, r]))
-    const fragments = new Map(), allowed = new Map(content.materials.map(m => [m.alias, m.lines]))
+    const fragments = new Map(), allowed = new Map(workspace ? [] : content.materials.map(m => [m.alias, m.lines]))
     for (const f of view.fragments) {
       if (!only(f, 'id', 'source', 'text', 'partial') || !index(f.id) || fragments.has(f.id) ||
           typeof f.partial !== 'boolean' || typeof f.text !== 'string' || !f.text.trim() || Array.from(f.text).length > 512) throw Error()
@@ -126,9 +155,9 @@
       fragments.set(f.id, f)
     }
     for (const r of view.records) {
-      if ((view.stopped || view.gaps.length) && (r.body || r.name || r.originals || r.before)) throw Error()
+      if ((view.stopped || view.gaps.length) && (r.body || r.name || r.originals || r.before || r.activities)) throw Error()
       if (r.before && view.requests.findLast(item => item.after < r.seq)?.id !== r.before) throw Error()
-      if (r.kind === 'tool_result_success' && r.body && !records.get(r.requestSeq)?.read) throw Error()
+      if (r.kind === 'tool_result_success' && r.body && !(workspace ? r.activities?.some(a => a.name && a.state === 'ok') : records.get(r.requestSeq)?.read)) throw Error()
       if (r.read !== undefined && (view.gaps.length || view.stopped || r.kind !== 'tool_request' || !only(r.read, 'alias', 'offset', 'limit') ||
           !allowed.has(r.read.alias) || !aliasPattern.test(r.read.alias) || [r.read.offset, r.read.limit].some(n =>
             n !== undefined && (!index(n) || !n || n > 999999)))) throw Error()
@@ -162,7 +191,7 @@
         if (p.body !== undefined) {
           if (p.source === '运行上下文' || p.role === 'unknown' || records.get(p.seq)?.interrupted ||
               p.role === 'tool' && records.get(p.seq)?.body?.id !== p.body?.id) throw Error()
-          checkBody(p.body)
+          checkBody(p.body, references)
         }
         if (p.source === '未关联') {
           if (coverage !== '局部' || !only(p, 'role', 'source', ...rich ? ['body'] : [])) throw Error()
@@ -230,7 +259,7 @@
   }
   async function validate(view, permission) {
     const content = permission && typeof permission === 'object' ? permission : null
-    const rich = content?.version === 2
+    const rich = paged(content), workspace = content?.version === 3
     const allowApprovedLine = permission === true
     if (!only(view, 'source', 'records', 'gaps', 'stopped', 'latestSeq', 'coverage', 'requestInclusion',
         ...content ? ['version', 'fragments', 'requests'] : [], ...rich ? ['windowed'] : []) ||
@@ -239,20 +268,23 @@
         !Array.isArray(view.records) || view.records.length > 128 || !Array.isArray(view.gaps) || view.gaps.length > 4 ||
         view.gaps.some(g => !['容量已满', '观测中断', '调用冲突', '记录不完整'].includes(g)) ||
         view.coverage !== (view.gaps.length ? '有缺口' : '局部')) throw Error()
-    let previous = -1, lastCall = 0, line
-    const requests = new Map()
+    let previous = -1, lastCall = 0, line, activities = 0
+    const requests = new Map(), references = new Map()
     for (const row of view.records) {
       const { seq, kind, turn, step, call, requestSeq, schedule, visibility, text } = row
       const success = kind === 'tool_result_success', failure = kind === 'tool_result_failure'
+      const unconfirmed = workspace && kind === 'tool_result_unknown'
+      const tool = kind === 'tool_request' || success || failure || unconfirmed
       const excerpt = content && index(row.fragmentId)
       const compact = rich && compactFields.has(kind)
-      if (compact) checkCompact(row)
-      else if (!kinds.has(kind) || Object.keys(row).some(key => !fields.has(key) && !(content && ['fragmentId', 'read'].includes(key)) &&
-          !(rich && ['name', 'body'].includes(key)))) throw Error()
+      if (compact) checkCompact(row, references)
+      else if (!kinds.has(kind) && !unconfirmed || Object.keys(row).some(key => !fields.has(key) && !(content && ['fragmentId', 'read'].includes(key)) &&
+          !(rich && ['name', 'body'].includes(key)) && !(workspace && tool && key === 'activities'))) throw Error()
+      if (workspace && (row.read !== undefined || row.error !== undefined || row.added !== undefined)) throw Error()
       if (row.name !== undefined && (kind !== 'tool_request' || !label(row.name))) throw Error()
       if (row.body !== undefined) {
         if (row.interrupted || !['prompt_received', 'model_reply', 'tool_request', 'tool_result_success', 'compaction_replaced'].includes(kind)) throw Error()
-        checkBody(row.body)
+        checkBody(row.body, references)
       }
       if (!index(seq) || seq <= previous || !index(row.ms) || ((!compact && kind !== 'prompt_received') || turn !== undefined) && !index(turn) ||
           (step !== undefined || ['step_started', 'next_step', 'step_ended', 'model_reply'].includes(kind)) && !index(step) ||
@@ -261,8 +293,13 @@
           (content && (schedule || text !== undefined || visibility !== (excerpt ? '局部' : '隐藏'))) ||
           (!content && visibility !== '隐藏' && !(success && schedule && ['截断', '局部'].includes(visibility)))) throw Error()
       previous = seq
-      if (kind === 'tool_request' || success || failure) {
+      if (tool) {
         if (!index(step) || !positive(call) || !rich && call > 32) throw Error()
+        if (row.activities !== undefined) {
+          checkActivities(row, requests.get(call), references)
+          activities += row.activities.length
+          if (activities > 512) throw Error()
+        }
         if (kind === 'tool_request') {
           if (requests.has(call) || requestSeq !== undefined || rich && call <= lastCall) throw Error()
           lastCall = call
@@ -280,7 +317,7 @@
         line = text
       }
     }
-    if (content) validateContent(view, content)
+    if (content) validateContent(view, content, references)
     if (line !== undefined) {
       // Independently pin the reviewed line, never its plaintext, even for a stale Host.
       const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(line))
@@ -375,7 +412,7 @@
       if (!eligible(owner)) return publish({ owner, reason: 'unavailable' })
       const id = owner.sessionId, online = owner.online, saved = grants.get(id)
       if (saved) permission = saved.permission
-      const modern = permission?.version === 2
+      const modern = paged(permission)
       const ticket = run = { owner, abort: new AbortController(), grant: saved, key: saved?.key }
       const { signal } = ticket.abort
       const current = () => { check(); return run === ticket }
@@ -489,6 +526,64 @@
       return { ...row, request }
     })
   }
+  // Resolve temporary identities only inside the matching request, and only
+  // from results already present in this playback frame. Names are not keys.
+  function resourcesAt(turn) {
+    const resolved = new Map(), resources = new Map()
+    const closed = turn.some(row => ['turn_ended', 'turn_canceled', 'turn_stopped'].includes(row.kind))
+    const returned = new Map()
+    for (const row of turn) {
+      if (row.requestSeq !== undefined) returned.set(row.requestSeq, new Set())
+      for (const a of row.activities ?? []) {
+        returned.get(row.requestSeq)?.add(a.replaces ?? a.id)
+        if (a.replaces) resolved.set(`${row.requestSeq}:${a.replaces}`, a.id)
+      }
+    }
+    for (const row of turn) {
+      row.activities?.forEach((item, index) => {
+        const id = resolved.get(`${row.seq}:${item.id}`) ?? item.id
+        const resource = resources.get(id) ?? { id, history: [] }
+        const results = returned.get(row.seq)
+        if (item.state === 'pending' && (results ? !results.has(item.id) : closed)) item = { ...item, state: 'unknown' }
+        resource.history.push({ row, item, index })
+        resources.delete(id)
+        resources.set(id, resource)
+      })
+    }
+    return [...resources.values()].reverse()
+  }
+  function handoff(row) {
+    if (!row?.kind.startsWith('tool_result_')) return
+    const directions = new Set()
+    for (const { op, state } of row.activities ?? []) {
+      if (state === 'ok') directions.add(['read', 'search', 'list', 'hit'].includes(op) ? 'space' : 'tool')
+    }
+    // A single wire cannot convey two opposite directions without guessing.
+    if (directions.size === 1) return [...directions][0]
+  }
+  function toolAction(row) {
+    const items = row.activities
+    const read = items?.length === 1 && items[0].op === 'read' ? items[0] : null
+    const legacy = row.read || row.schedule
+    if (row.kind === 'tool_request') return { title: read || legacy ? '请求读取' : '请求工具', mark: 'request', from: 'model' }
+    const from = 'tool'
+    if (items?.every(a => a.state === 'cancelled' || a.state === 'denied')) {
+      const denied = items.some(a => a.state === 'denied'), cancelled = items.some(a => a.state === 'cancelled')
+      const status = denied && cancelled ? '取消或拒绝' : denied ? '被拒绝' : '已取消'
+      return { title: `${read ? '读取' : '工具'}${status}`, mark: denied ? 'lock' : 'cancel', from }
+    }
+    if (row.kind === 'tool_result_success') {
+      if (items?.some(item => item.state !== 'ok')) {
+        const states = new Set(items.map(item => item.state))
+        const failed = states.has('failed') || states.has('missing')
+        const status = failed ? states.size > 1 ? '部分失败' : '操作失败' : states.has('unknown') ? '有未确认项' : '有未完成项'
+        return { title: `工具返回 · ${status}`, mark: 'gap', from }
+      }
+      return { title: read || legacy ? '读取成功' : '工具成功', mark: 'ok', from }
+    }
+    if (row.kind === 'tool_result_failure') return { title: read && ['missing', 'failed'].includes(read.state) || legacy ? '读取失败' : '工具失败', mark: 'fail', from }
+    return { title: '工具结果未确认', mark: 'unknown', from }
+  }
   function focus(past) {
     const start = past.findLastIndex(r => r.kind === 'turn_started')
     const turn = past.slice(Math.max(0, start))
@@ -498,12 +593,19 @@
     const answer = latest.findLast(r => r.kind === 'model_reply' || r.kind === 'tool_request')
     // New questions and tool results do not change the last model input.
     const assembled = past.findLast(r => r.request)
-    return { prompt, answer, tool, assembled, turn: past.at(-1)?.turn ?? past[start]?.turn, latest }
+    const currentTurn = turn.findLast(row => row.turn !== undefined)?.turn
+    const resources = resourcesAt(turn.filter(row => row.turn === currentTurn))
+    return { prompt, answer, tool, assembled, turn: currentTurn, latest, resources }
   }
   function navigate(state, event, records) {
     const reading = state.reading ? { context: true } : null
     switch (event.type) {
       case 'toggle': return { ...state, reading: state.reading ? null : { context: true } }
+      case 'resource': {
+        const { seq, index } = event
+        const item = records.find(row => row.seq === seq)?.activities?.[index]
+        return item ? { ...state, reading: { resource: item.id, seq, index, exact: !!event.exact } } : state
+      }
       case 'read': {
         const item = records.find(r => r.seq === event.seq)
         if (!item) return state
@@ -519,7 +621,17 @@
       default: return state
     }
   }
+  function resourceAt(resources, anchor) {
+    return resources.find(resource => resource.history.some(({ row, item, index }) =>
+      row.seq === anchor.seq && item.id === anchor.resource && index === anchor.index))
+  }
   function readingAt(reading, frame, past) {
+    if (reading?.resource) {
+      const resource = resourceAt(frame.resources, reading)
+      if (!resource) return
+      const entry = reading.exact ? resource.history.find(e => e.row.seq === reading.seq && e.index === reading.index) : resource.history.at(-1)
+      return { ...resource, entry }
+    }
     if (reading && !reading.context && (reading.seq === past.at(-1)?.seq ||
         reading.turn === frame.turn && reading.at === frame.assembled?.seq)) return past.find(item => item.seq === reading.seq)
     return frame.assembled
@@ -527,7 +639,7 @@
   // The retained timeline is the queue. A deadline carries no payload, and is
   // measured from display time (not from the host's publication timestamp).
   const dwell = new Map([['prompt_received', 650], ['assembled', 800], ['model_reply', 900],
-    ['tool_request', 950], ['tool_result_success', 1100], ['tool_result_failure', 1100],
+    ['tool_request', 950], ['tool_result_success', 1100], ['tool_result_failure', 1100], ['tool_result_unknown', 1100],
     ['compaction_start', 750], ['compaction_summary', 850], ['compaction_replaced', 1200],
     ['compaction_end', 650], ['compaction_prune', 800], ['turn_canceled', 650], ['turn_stopped', 650], ['turn_ended', 600]])
   function playback(records, cursor, now, catchUp = false) {
@@ -575,7 +687,7 @@
     }
     return { events, replaced, before, after, changes, missing, superseded: next?.kind === 'compaction_replaced' }
   }
-  if (typeof window === 'undefined') return { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, navigate, playback, partChanges, checkPage, through, compressionAt, readingAt }
+  if (typeof window === 'undefined') return { open, eligible, send, presentation, pin, position, workspacePermission, validate, timeline, focus, navigate, playback, partChanges, checkPage, through, compressionAt, readingAt, handoff, toolAction }
 
   window.__ModuleLoader__.load({ id, factory(require) {
     const { createElement: h, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react')
@@ -655,8 +767,6 @@
       }
       function Setup({ owner, reason }) {
         const en = useEnglish()
-        const [selection, setSelection] = useState('')
-        const materials = choices(selection)
         const status = {
           busy: en ? 'In use' : '已占用', unavailable: en ? 'Unavailable' : '不可用',
           disconnected: en ? 'Disconnected' : '已断开',
@@ -668,16 +778,11 @@
           h('div', { className: 'tp-boundary', role: 'img', 'aria-label': boundary },
             box('tp-unfiltered', icon('user'), icon('gap')), box('tp-filtered', icon('lock'))),
           h('section', { className: 'tp-choice' }, h('h3', null, en ? 'Dedicated, non-sensitive conversation only' : '仅用于无敏教学专用会话'),
-            h('p', null, en ? 'Show public Q&A, model inputs including instructions and tool definitions, and selected lines. Closing the sidebar keeps this permission.' :
-              '展示公开问答、模型输入（含指令和工具定义）及选定材料行。关闭右栏后授权仍有效。'),
+            h('p', null, en ? 'Show public Q&A, model inputs (including instructions and tool definitions), and activity and shareable content in the current workspace. Closing the sidebar keeps this permission. Changing workspaces requires approval again.' :
+              '展示公开问答、模型输入（含指令和工具定义），以及当前工作区的实际操作和可公开内容。关闭右栏后授权仍有效，切换工作区须重新启用。'),
             h('p', null, boundary),
-            h('label', null, en ? 'Optional · reviewed alias:lines' : '可选 · 已审材料别名：行号',
-              h('textarea', { rows: 2, value: selection, maxLength: 2048, autoComplete: 'off', spellCheck: false,
-                placeholder: '实验记录：2,3', 'aria-invalid': !materials,
-                onChange: e => { const value = e.target.value; setSelection(/[^\u4e00-\u9fff0-9:：,，\n]/u.test(value) ? '' : value) } })),
             button(en ? 'Enable for this conversation' : '启用本会话示教',
-              () => stream.start(owner, { version: 2, dialogue: true, context: true, materials, verifiedAdditions: true }),
-              { disabled: !materials, className: 'tp-primary' })))
+              () => stream.start(owner, workspacePermission), { className: 'tp-primary' })))
       }
       function Panel({ sessionId, useTabInfo }) {
         const { tab, sidebar: layout, panel } = useTabInfo()
@@ -719,17 +824,23 @@
     }
 
     const roles = { user: '提问者', app: '应用', model: '模型', tool: '工具', space: '工作空间' }
+    const objectName = item => item.name ?? `对象 #${item.id}`
+    const statusIcons = { pending: 'request', ok: 'ok', missing: 'fail', failed: 'fail', denied: 'lock',
+      cancelled: 'cancel', unknown: 'unknown', skipped: 'gap' }
+    function activityLabel(item, row) {
+      const op = operations[item.op]
+      if (['search', 'list'].includes(item.op) && item.state === 'ok' && !item.partial && !row.activities.some(a => a.op === 'hit')) return `${op} · 未命中`
+      return item.state === 'pending' ? `请求${op}` : `${op} · ${outcomes[item.state]}`
+    }
     // Only observed handoffs have a sender. A step boundary is not a model call.
     function action(row) {
+      if (row?.kind.startsWith('tool_')) return toolAction(row)
       switch (row?.kind) {
         case 'turn_started': return { title: '轮次开始', mark: 'start' }
         case 'prompt_received': return { title: '提问', mark: 'user', from: 'user' }
         case 'assembled': return { title: `组装请求 ${row.request.id}`, mark: 'stack', from: 'app', to: 'model' }
         case 'step_started': case 'next_step': return { title: `步骤 ${row.step}`, mark: 'start' }
         case 'step_ended': return { title: `步骤 ${row.step} 结束`, mark: 'end' }
-        case 'tool_request': return { title: row.read || row.schedule ? '请求读取' : '请求工具', mark: 'request', from: 'model' }
-        case 'tool_result_success': return { title: row.read || row.schedule ? '读取成功' : '工具成功', mark: 'ok', from: 'tool' }
-        case 'tool_result_failure': return { title: row.read || row.schedule ? '读取失败' : '工具失败', mark: 'fail', from: 'tool' }
         case 'model_reply': return { title: row.text ? '公开回答' : '模型消息', mark: row.interrupted ? 'gap' : 'model', from: 'model' }
         case 'turn_ended': return { title: '轮次结束', mark: 'end' }
         case 'turn_canceled': return { title: '取消', mark: 'cancel' }
@@ -769,6 +880,18 @@
       if (row.text) return h('div', { className: 'tp-fragment', role: 'group', 'aria-label': '获准摘录' },
         full ? box('tp-quote', row.text, row.partial && h('span', { className: 'tp-cut', role: 'img', 'aria-label': '局部摘录' })) : h(Fade, { className: 'tp-excerpt', vertical }, h('span', null, row.text)))
       if (row.error) return bold(row.error)
+      if (row.activities) {
+        const first = row.activities[0]
+        if (row.kind !== 'tool_request' && row.activities.length > 1) {
+          const counts = new Map()
+          for (const { state } of row.activities) counts.set(state, (counts.get(state) ?? 0) + 1)
+          const summary = Array.from(counts, ([state, count]) => `${outcomes[state]} ${count} 项`).join(' · ')
+          return h(Fade, { className: 'tp-excerpt', vertical }, h('span', null, summary))
+        }
+        return h(Fade, { className: 'tp-excerpt', vertical }, h('span', null,
+          objectName(first), row.kind !== 'tool_request' && ` · ${outcomes[first.state]}`,
+          row.activities.length > 1 && ` 等 ${row.activities.length} 项`))
+      }
       if (row.read && row.kind === 'tool_request') return box('tp-row tp-params', icon('file'), bold(row.read.alias),
         row.read.offset && h('span', null, `起始行 ${row.read.offset}`), row.read.limit && h('span', null, `最多 ${row.read.limit} 行`))
       if (row.visibility === '截断') return h('span', { className: 'tp-cut', role: 'img', 'aria-label': '源端截断' })
@@ -777,7 +900,7 @@
 
     // Each route stays attached to the measured chamber edges. Layout never drives
     // playback: the CSS motion path changes in place, keyed only by event/replay.
-    function Wires({ from, to, mark, tick }) {
+    function Wires({ from, to, mark, tick, transfer }) {
       const svg = useRef(null)
       const [routes, update] = useState([])
       useLayoutEffect(() => {
@@ -806,14 +929,15 @@
         return () => observer.disconnect()
       }, [])
       return h('svg', { ref: svg, className: 'tp-wires', 'aria-hidden': true }, routes.map(({ name, a, b, vertical }) => {
-        const reverse = from === 'app' && to === name
-        const active = reverse || name === from, failed = active && mark === 'fail'
+        const workspace = name === 'space'
+        const reverse = workspace ? transfer === 'tool' : from === 'app' && to === name
+        const active = workspace ? !!transfer : reverse || name === from, failed = active && !workspace && mark === 'fail'
         const [x, y] = reverse ? b : a, [u, v] = reverse ? a : b, mx = (x + u) / 2, my = (y + v) / 2
         const curve = vertical ? `${x} ${my},${u} ${my}` : `${mx} ${y},${mx} ${v}`
         const angle = Math.atan2(vertical ? v - y : 0, vertical ? 0 : u - x) * 180 / Math.PI
         const d = `M${x} ${y} C${curve},${u} ${v}`
         const track = { offsetPath: `path("${d}")` }
-        return h('g', { key: name, className: active ? 'tp-lit' : undefined },
+        return h('g', { key: name, className: active ? 'tp-lit' : undefined, 'data-mark': workspace && active ? 'ok' : undefined },
           h('path', { d, className: 'tp-rail', pathLength: 100, strokeDasharray: failed ? '34 32 34' : undefined }),
           h('circle', { cx: a[0], cy: a[1], r: 4.5 }), h('circle', { cx: b[0], cy: b[1], r: 4.5 }),
           active && h('g', { key: tick },
@@ -822,7 +946,7 @@
               h('path', { d: 'M-6 -5 1 0 -6 5', className: 'tp-tip', transform: `translate(${u} ${v}) rotate(${angle}) translate(-8 0)` }),
             !failed && h('circle', { cx: u, cy: v, r: 10, className: 'tp-arrive' }),
             h('path', { className: 'tp-packet', style: track, d: failed ? 'M-3 -7h6l4 4v6l-4 4h-6l-4-4v-6z' :
-              mark === 'ok' ? 'M-7 -5h14V5H-7z' : 'M-6 0a6 6 0 1 0 12 0 6 6 0 1 0-12 0' })))
+              workspace || mark === 'ok' ? 'M-7 -5h14V5H-7z' : 'M-6 0a6 6 0 1 0 12 0 6 6 0 1 0-12 0' })))
       }))
     }
     function summary(request, jump) {
@@ -950,9 +1074,34 @@
         previous?.parts.filter(p => changes.get(p.id) === '移除').map((p, i) => part(p, `old${i}`)),
         delta && delta.omitted.map(seq => button(`未纳入 · 工具返回 [${seq}]`, () => select(seq), { key: seq })))
     }
-    function Scene({ row, frame, current, tick, inspect }) {
+    function Resources({ resources, openResource, selected }) {
+      const area = useRef(null), focused = useRef(null)
+      const last = resources[0].history.at(-1)
+      useLayoutEffect(() => {
+        const pane = area.current, owner = focused.current && resourceAt(resources, focused.current)
+        const target = owner && pane.querySelector(`[data-resource="${owner.id}"]`)
+        if (!target) { pane.scrollTop = 0; return }
+        // The focused temporary button may have merged into an earlier one.
+        if (document.activeElement !== target) target.focus({ preventScroll: true })
+        const bounds = pane.getBoundingClientRect(), item = target.getBoundingClientRect()
+        if (item.top < bounds.top) pane.scrollTop += item.top - bounds.top
+        else if (item.bottom > bounds.bottom) pane.scrollTop += item.bottom - bounds.bottom
+      }, [last.row.seq, last.index, last.item.id])
+      return h(Fade, { area, className: 'tp-resources', vertical: true }, box('tp-stack', resources.map(({ id, history }) => {
+        const { item, row, index } = history.at(-1)
+        return button(h('span', null,
+          h('span', { className: 'tp-resource-name' }, objectName(item)),
+          h('span', { className: 'tp-action' }, icon(statusIcons[item.state]), activityLabel(item, row), item.partial && ' · 局部')),
+        () => openResource(row.seq, index), { key: id, className: 'tp-resource', 'aria-pressed': selected === id, 'data-resource': id,
+          onFocus: () => { focused.current = { seq: row.seq, index, resource: item.id } },
+          onBlur: () => queueMicrotask(() => { if (!area.current?.contains(document.activeElement)) focused.current = null }),
+          'data-recent': row.seq === last.row.seq, 'data-op': item.op, 'data-state': item.state })
+      })))
+    }
+    function Scene({ row, frame, current, tick, inspect, openResource, selected }) {
       const { from, to = 'app', mark } = current
       const { prompt, answer, tool, assembled, latest } = frame
+      const transfer = handoff(row)
       const request = assembled?.request
       const assembling = !!request && row?.seq === assembled.seq
       const call = latest.findLastIndex(item => item.seq === assembled?.seq)
@@ -965,7 +1114,7 @@
         if (item.requestSeq !== undefined) pending.delete(item.requestSeq)
       }
       function node(role, body, label) {
-        const lit = from && (role === from || role === to)
+        const lit = from && (role === from || role === to || role === 'space' && transfer)
         return h('div', { className: 'tp-node', 'data-role': role, 'data-lit': !!lit },
           box('tp-cap', icon(role), bold(roles[role]), label && h('span', null, label)), body)
       }
@@ -993,7 +1142,8 @@
           () => inspect(operation.seq), { className: 'tp-invoke' }),
         returned && button(box('tp-preview', box('tp-action', icon(status.mark), bold(status.title)), payload(tool, false, true)),
           () => inspect(tool.seq), { className: 'tp-result', 'data-mark': status.mark }))
-      const resource = returned && (tool.read || tool.schedule) && box('tp-paper',
+      const resource = frame.resources.length ? h(Resources, { resources: frame.resources, openResource, selected }) :
+        returned && (tool.read || tool.schedule) && box('tp-paper',
         box('tp-action', icon('file'), bold(tool.read?.alias ?? '课程安排表')),
         box('tp-action', icon(status.mark), tool.error ?? status.title))
       const auxiliary = row?.kind === 'compaction_summary' && row.auxiliary
@@ -1003,7 +1153,7 @@
         node('user', preview(prompt)), node('app', box('tp-slot', dispatch, context)),
         node('model', model, !auxiliary && call >= 0 && `#${request.id}${request.model ? ` · ${request.model}` : ''}`),
         box('tp-barrier', icon('lock', '职责隔离')),
-        node('tool', observed), node('space', resource), h(Wires, { from, to, mark, tick }))
+        node('tool', observed), node('space', resource, frame.resources.length || null), h(Wires, { from, to, mark, tick, transfer }))
     }
     function Compression({ compact, past, select, readPage, gaps }) {
       const { events, replaced, before, after, changes, superseded, missing } = compressionAt(past, compact)
@@ -1028,7 +1178,33 @@
               h(RequestDetail, { request: after, special: changes, past, select, readPage })) :
               superseded ? '再次替换前未见主请求' : gaps || missing ? '后续请求未确认' : '等待后续主请求'))
     }
-    function Reader({ row, assembled, reading, past, select, readPage, inspect, gaps }) {
+    function ResourceDetail({ resource, inspect, select, readPage, windowed }) {
+      const [choice, choose] = useState(null), selected = useRef(null)
+      const { history } = resource
+      const key = entry => `${entry.row.seq}:${entry.index}`
+      const active = choice ?? key(resource.entry)
+      useLayoutEffect(() => {
+        const item = selected.current, pane = item?.closest('.tp-evidence')
+        if (pane && item.previousElementSibling) pane.scrollTop += item.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12
+      }, [active])
+      return box('tp-parts tp-resource-detail', windowed && '仅显示窗口内的记录',
+        choice && !history.some(entry => key(entry) === choice) && '所选记录不可用',
+        history.slice().reverse().map(entry => {
+          const { item, row } = entry, open = key(entry) === active
+          const asking = row.kind === 'tool_request'
+          const change = ['edit', 'patch', 'write', 'create', 'delete', 'move'].includes(item.op)
+          return h('details', { key: key(entry), open, ref: open ? selected : null },
+            h('summary', { onClick: e => { e.preventDefault(); choose(open ? false : key(entry)) } },
+              `#${row.call} · ${activityLabel(item, row)}`, item.partial && ' · 局部'),
+            open && box('tp-parts', bold(objectName(item)),
+              box('tp-row', item.offset && `起始行 ${item.offset}`, item.limit && (asking ? `最多 ${item.limit} 行` : `${item.limit} 行`),
+                button(asking ? '查看工具请求' : '查看工具返回', () => inspect(row.seq)),
+                button(`定位交接 [${row.seq}]`, () => select(row.seq))),
+              item.body ? box('tp-parts', change ? '变更片段' : '获准内容', bodyView(item.body, readPage)) :
+                asking ? item.state === 'unknown' ? '未见返回' : '此时仅见请求' : change ? '无可核实的差异' : '正文不可用'))
+        }))
+    }
+    function Reader({ row, assembled, reading, past, select, readPage, inspect, gaps, openResource, windowed }) {
       const [mode, choose] = useState(row.compact ? 'compact' : 'input')
       const [large, enlarge] = useState(false)
       const { request } = row, comparison = request?.delta ?? request?.verified
@@ -1036,8 +1212,9 @@
       const [choice, pick] = useState(null)
       const compact = options.includes(choice) ? choice : row.compact ?? options.at(-1)
       const compare = mode === 'compare' && !!comparison
-      return h(Fade, { className: 'tp-evidence', vertical: true }, h('aside', { 'aria-label': '模型上下文', 'data-zoom': large },
-        box('tp-row', bold(request ? `模型上下文 ${request.id}` : action(row).title),
+      const resource = !!reading.resource
+      return h(Fade, { className: 'tp-evidence', vertical: true }, h('aside', { 'aria-label': resource ? '工作空间' : '模型上下文', 'data-zoom': large },
+        box('tp-row', bold(resource ? '工作空间 · 操作记录' : request ? `模型上下文 ${request.id}` : action(row).title),
           request && partialComparison(request), button(large ? '还原字号' : '放大正文', () => enlarge(!large))),
         box('tp-row', assembled && button('本次输入', () => request ? choose('input') : inspect(assembled.seq),
           { 'aria-pressed': !!request && mode === 'input' }),
@@ -1046,9 +1223,12 @@
           mode === 'compact' && options.length > 1 && h('select', { 'aria-label': '选择压缩操作', value: compact,
             onChange: e => pick(Number(e.target.value)) }, options.map(id => h('option', { key: id, value: id }, `压缩 ${id}`)))),
         mode === 'compact' && compact ? h(Compression, { key: compact, compact, past, select, readPage, gaps }) :
+          resource ? h(ResourceDetail, { resource: row, inspect, select, readPage, windowed }) :
           request ? box('tp-parts-wrap', compare && button(`上次 · 请求 ${comparison.from}`, () => select(`R${comparison.from}`)),
             h(RequestDetail, { request, past, select, readPage, compare, jump: reading.request === request.id ? reading.jump : undefined })) :
-            box('tp-parts', row.name && bold(row.name), row.requestSeq !== undefined && button(`工具请求 [${row.requestSeq}]`, () => select(row.requestSeq)),
+            box('tp-parts', row.name && bold(row.name), row.requestSeq !== undefined && button(`工具请求 [${row.requestSeq}]`, () => inspect(row.requestSeq)),
+              row.activities?.map((item, index) => button(`${objectName(item)} · ${activityLabel(item, row)}`,
+                () => openResource(row.seq, index, true), { key: index })),
               row.body ? bodyView(row.body, readPage) : row.text || row.error || row.read ? payload(row, true) : '正文不可用')))
     }
     function Board({ view, stop, revision, resumed, readPage, interrupted }) {
@@ -1078,8 +1258,8 @@
         }
       }, [records, fixed, cursor, backlog, stopped, gaps.length])
       const current = fixed && !row ? { mark: 'gap', title: view.windowed ? '已移出回看窗口' : '记录不可用' } : action(row)
-      const past = row ? through(records, index) : []
-      const frame = focus(past)
+      const past = useMemo(() => row ? through(records, index) : [], [records, index, row])
+      const frame = useMemo(() => focus(past), [past])
       const detail = readingAt(reading, frame, past)
       const waiting = interrupted && !view.requests?.length ? '切换期间未观察，等待下一次请求' : '等待模型请求'
       const canPlay = !!current.from && !stopped && !gaps.length
@@ -1096,6 +1276,7 @@
       }
       const toggle = () => move({ type: 'toggle' })
       const inspect = (seq, jump) => move({ type: 'read', seq, jump, turn: frame.turn, at: frame.assembled?.seq })
+      const openResource = (seq, index, exact) => move({ type: 'resource', seq, index, exact })
       const follow = () => {
         locate.current = true
         setCursor(playback(records, null, performance.now(), true))
@@ -1150,12 +1331,13 @@
           !row && !fixed && interrupted ? waiting : current.title ?? current.label,
           row?.call && ` #${row.call}`, row?.missingPendingResult && icon('gap', '缺少返回')),
           current.from && box('tp-route', roles[current.from], ' → ', roles[current.to ?? 'app']),
-          control('view', expanded ? '收起模型上下文' : '展开模型上下文', toggle, !row && !expanded, { 'aria-expanded': expanded }))),
+          control('view', reading?.resource ? '收起工作空间详情' : expanded ? '收起模型上下文' : '展开模型上下文', toggle, !row && !expanded, { 'aria-expanded': expanded }))),
         box('tp-main', h(Fade, { className: 'tp-scroll', area: viewport, vertical: true },
-          h(Scene, { row: past.at(-1), current, tick, frame, inspect, content: !!view.version })), expanded &&
-          (detail ? h(Reader, { key: `${detail.seq}:${reading.jump ?? ''}`, row: detail, assembled: frame.assembled,
-            reading, past, select, readPage, inspect, gaps: !!gaps.length || stopped }) :
-            box('tp-evidence', fixed && !row || gaps.length || stopped ? '记录不可用' : waiting))),
+          h(Scene, { row: past.at(-1), current, tick, frame, inspect, openResource, selected: reading?.resource && detail?.id })), expanded &&
+          (detail ? h(Reader, { key: reading.resource ? `file:${reading.seq}:${reading.index}:${reading.exact}` : `${detail.seq}:${reading.jump ?? ''}`,
+            row: detail, assembled: frame.assembled, reading, past, select, readPage, inspect, openResource, windowed: view.windowed,
+            gaps: !!gaps.length || stopped }) :
+            box('tp-evidence', reading.resource || fixed && !row || gaps.length || stopped ? '记录不可用' : waiting))),
         box('tp-foot', h(Fade, { className: 'tp-strip' }, h('div', { className: 'tp-history' },
           past.map(item => {
             const { mark, title, label } = action(item)
@@ -1184,7 +1366,6 @@
 .tp-class :is(.tp-setup,.tp-board){font-size:clamp(14px,1.3cqi + 7px,19px);--pad:clamp(7px,1.4cqi,16px)}
 .tp-class .tp-setup{margin:auto;max-width:680px;padding:var(--pad);display:grid;gap:1em}
 .tp-class .tp-choice{display:grid;gap:.65em;padding:1em;border-radius:12px;border:1px solid var(--line)}
-.tp-class .tp-choice textarea{display:block;margin-top:.4em;width:100%;background:transparent;color:inherit;font:inherit;padding:.5em;border:1px solid var(--line);border-radius:8px;resize:vertical}.tp-class .tp-choice textarea[aria-invalid=true]{border-color:#b91c1c}
 .tp-class :is(.tp-row,.tp-head,.tp-banner,.tp-cap,.tp-source,.tp-boundary,.tp-boundary>div){display:flex;align-items:center;gap:.45em;flex-wrap:wrap}
 .tp-class svg{flex:none;display:block}.tp-class .tp-boundary{gap:0;max-width:16em;border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .tp-class .tp-boundary>div{justify-content:center;padding:.7em;flex:1}.tp-class .tp-unfiltered{color:#b45309}.tp-class .tp-filtered{background:#d1fae5;color:#065f46}
@@ -1212,7 +1393,7 @@
 .tp-class .tp-cap strong{flex:none}.tp-class .tp-cap span{overflow:hidden;text-overflow:ellipsis;font-size:.88em}
 .tp-class .tp-node[data-lit=true]{border-color:var(--ink);box-shadow:0 0 0 2px var(--ink),0 6px 16px #0f172a18}
 .tp-class .tp-scene[data-active=true] .tp-node[data-lit=false]:not(:has(button,.tp-paper)){opacity:.75}
-.tp-class .tp-node:is([data-role=tool],[data-role=space]):not(:has(.tp-result,.tp-paper)){border-style:dashed;--cap:#e2e8f0;--fg:#475569}
+.tp-class .tp-node:is([data-role=tool],[data-role=space]):not(:has(.tp-result,.tp-paper,.tp-resource)){border-style:dashed;--cap:#e2e8f0;--fg:#475569}
 .tp-class .tp-barrier{grid-area:wall;display:grid;place-items:center;align-self:center;padding:.16em;background:repeating-linear-gradient(-45deg,#e1e7ef 0 7px,#f4f7fb 7px 14px);border:1px solid #afbed0;border-radius:6px}
 .tp-class .tp-barrier svg{padding:.1em;background:white;border-radius:3px}
 .tp-class :is(.tp-action,.tp-file,.tp-handoff){display:flex;align-items:center;justify-content:center;gap:.32em}
@@ -1229,7 +1410,7 @@
 .tp-class :is(button.tp-peek,button.tp-result){align-self:stretch;container-type:size;overflow:hidden;padding:.1em .3em;font-size:1em;font-weight:650}
 .tp-class button.tp-peek{border:0;background:transparent;font-size:1.06em}
 .tp-class .tp-preview .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.45;max-height:min(4lh,100cqh - .8em);text-wrap:pretty}
-.tp-class .tp-result .tp-preview .tp-excerpt[data-vertical=true]{max-height:min(4lh,100cqh - 2.4em)}
+.tp-class .tp-result .tp-preview .tp-excerpt[data-vertical=true],.tp-class .tp-preview>strong+.tp-excerpt[data-vertical=true]{max-height:min(4lh,100cqh - 2.4em)}
 .tp-class .tp-excerpt[data-vertical=true] span,.tp-class .tp-quote{overflow-wrap:anywhere;max-width:100%}
 .tp-class .tp-node[data-role=model] .tp-excerpt{text-align:center;font-size:1.1em;color:#193d83}
 .tp-class .tp-request-body,.tp-class .tp-parts{display:grid;gap:.3em;text-align:start;width:100%}
@@ -1246,6 +1427,16 @@
 .tp-class .tp-part{padding:.5em;border-left:3px solid #94a3b8;background:#f1f5f9}.tp-class .tp-part[data-change=新增]{border-color:#047857;background:#ecfdf5;color:#065f46}
 .tp-class .tp-part[data-change=移除]{border-color:#be123c;background:#fff1f2;color:#881337}.tp-class .tp-part[data-change=变化]{border-color:#a16207;background:#fffbeb}
 .tp-class .tp-paper{margin:.4em;background:#f8fafc;border:1px solid var(--line);border-radius:4px;padding:.4em}
+.tp-class .tp-resources{align-self:stretch;min-height:0;overflow:auto;scrollbar-width:thin;overflow-anchor:none;background:#eef3f9}
+.tp-class .tp-resources .tp-stack{display:grid;gap:.25em;padding:.3em}
+.tp-class button.tp-resource{display:grid;width:100%;padding:.17em .35em;border-inline-start:3px solid var(--line);border-radius:5px;text-align:start}
+.tp-class .tp-resource-name{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:650}
+.tp-class .tp-resource .tp-action{justify-content:start;gap:.22em;color:#475569;font-size:.95em}
+.tp-class .tp-resource[data-state=pending] .tp-action{color:#1d4ed8}.tp-class .tp-resource[data-state=ok] .tp-action{color:#047857}
+.tp-class .tp-resource:is([data-state=missing],[data-state=failed],[data-state=denied]) .tp-action{color:#b91c1c}
+.tp-class .tp-resource[data-recent=true]{border-inline-start-color:#1d4ed8}.tp-class .tp-resource[data-recent=true] .tp-action{font-weight:700}
+.tp-class .tp-resource[data-recent=true] .tp-action::after{content:'';margin-inline-start:auto;border-block:.32em solid transparent;border-inline-start:.42em solid currentColor}
+.tp-class .tp-resource-detail details[open]>summary{background:var(--tint);color:#1e3a8a}.tp-class .tp-resource-detail details>.tp-parts{padding:.4em}
 .tp-class .tp-cut{display:inline-block;width:2.8em;height:.65em;margin-inline-start:.35em;background:repeating-linear-gradient(-55deg,currentColor 0 1px,transparent 1px 4px);mask-image:linear-gradient(to right,#000,transparent)}
 .tp-class :is(.tp-blocks,.tp-meta){display:flex;align-items:center;gap:.27em}
 .tp-class .tp-blocks button{padding:.25em .1em;border-radius:5px}
@@ -1263,7 +1454,7 @@
 .tp-class .tp-fragment{display:grid;grid-template-columns:minmax(0,1fr);text-align:left;padding:.24em .35em;border-block:1px solid color-mix(in srgb,currentColor 18%,transparent)}
 .tp-class .tp-excerpt{white-space:nowrap;overflow:hidden;text-align:left}.tp-class .tp-excerpt span{display:inline-block}
 .tp-class .tp-evidence{flex:none;overflow:auto;height:42%;border-top:4px solid var(--ink);scrollbar-gutter:stable}
-.tp-class .tp-evidence aside[data-zoom=true] .tp-quote{font-size:1.42em}.tp-class .tp-body{padding-block:.35em}
+.tp-class .tp-evidence aside[data-zoom=true] :is(.tp-quote,.tp-resource-detail details>.tp-parts>strong){font-size:1.42em}.tp-class .tp-body{padding-block:.35em}
 .tp-class .tp-find{position:sticky;top:0;background:#fff;padding:.35em;border:1px solid var(--line);border-radius:6px;z-index:1}
 .tp-class .tp-find input{flex:1 1 7em;color:inherit;background:#f8fafc;border:1px solid var(--line);padding:.3em;font:inherit;border-radius:4px}
 .tp-class .tp-evidence mark{color:#713f12;background:#fef08a}.tp-class .tp-tools>summary{background:var(--tint);color:#1e3a8a;font-weight:650}
@@ -1278,7 +1469,7 @@
 .tp-class .tp-rail,.tp-class .tp-tip,.tp-class .tp-break,.tp-class .tp-arrive,.tp-class .tp-origin{fill:none}
 .tp-class .tp-lit{stroke:var(--ink);stroke-width:2.6}.tp-class .tp-tip{stroke-linejoin:round}.tp-class .tp-packet{offset-distance:100%;fill:var(--ink);stroke:white;stroke-width:1.7}
 .tp-class [data-mark=request] .tp-lit .tp-rail{stroke-dasharray:6 6}.tp-class [data-mark=request] .tp-packet{fill:white;stroke:var(--ink);stroke-width:3}
-.tp-class [data-mark=fail] .tp-packet{offset-distance:29%}.tp-class .tp-arrive{stroke-width:1.6}
+.tp-class [data-mark=fail] .tp-lit:not([data-mark=ok]) .tp-packet{offset-distance:29%}.tp-class .tp-arrive{stroke-width:1.6}
 @container cutaway (max-width:520px){
  .tp-class .tp-scene{grid-template-columns:1fr 1.8em 1fr;min-height:32em;padding:.45em;grid-template-rows:1fr 2em 1.5fr 2.1em 1fr}
  .tp-class button.tp-peek{font-size:1em;padding:.1em}.tp-class .tp-cap{font-size:.95em;padding:.28em;gap:.25em}

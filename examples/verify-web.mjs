@@ -10,6 +10,9 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import manifest from '../probe/package.json' with { type: 'json' }
+import { browserProfile, liveMode, sampleFile, workspaceFolder } from './browser-profile.mjs'
+import { checkWorkspace, final, knownFile, workspaceArtifacts, workspacePolicy } from './workspace-case.mjs'
+import { checkLocal, localFiles, localRoute, longFile, original } from './local-file-case.mjs'
 
 const manual = process.argv[2] === '--manual'
 const prepare = process.argv[2] === '--prepare'
@@ -22,9 +25,12 @@ const bind = '127.0.0.1'
 const ready = '隔离走查已就绪'
 
 // Only known artifacts in this invocation's fresh tree; never follow links or remove unknown files.
-function clean(root, dir, pkg) {
+function clean(root, dir, pkg, mode) {
+  const folder = join(root, 'work', workspaceFolder)
+  const artifacts = mode === 'workspace' ? workspaceArtifacts(folder) : new Map()
+  if (mode === 'local') artifacts.set(join(folder, longFile), [original])
   const expected = new Set([join(root, 'web.yml'),
-    join(root, 'work/deepseek-harness/default-workspace/test-beam.txt'),
+    ...(artifacts.size ? [] : [join(folder, sampleFile)]),
     ...['package.json', 'cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml'].map(f => join(dir, f)),
     join(root, 'home', '.credentials.yaml'), join(root, 'home', 'storages', 'workspace.json'),
     join(root, 'node-addon-native-custom-loader', 'native-cache', 'node-addon-require-builtin-win32-x64-msvc',
@@ -43,7 +49,8 @@ function clean(root, dir, pkg) {
         /^home\/cache\/session-search\/[a-f0-9]{64}\.sqlite(?:-wal|-shm)?$/.test(local) ||
         /^home\/storages\/(?:cua_permissions_[a-f0-9]{64}|session_projcache\/sessions\/session-[a-f0-9-]{36})\.json$/.test(local) ||
         /^home\/sessions\/[^/]+\/session-[a-f0-9-]{36}\/session\.v4\.jsonl\.zstd$/.test(local)
-      assert.ok(stat.isFile() && (expected.has(path) || sessionFile), `发现未知工件，停止清理：${root}`)
+      assert.ok(stat.isFile() && (expected.has(path) || sessionFile ||
+        artifacts.has(path) && knownFile(path, artifacts.get(path))), `发现未知工件，停止清理：${root}`)
       unlinkSync(path)
     }
   }
@@ -90,9 +97,9 @@ async function launch(browser) {
       env: { SystemRoot: process.env.SystemRoot, ELECTRON_RUN_AS_NODE: '1',
         HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, TEMP: root, TMP: root,
         ...(prepare && { TEACHING_SOURCE: join(homedir(), '.dsh', 'cordis.patch.yml') }),
-        ...(browser && browser.mode !== 'offline' && { TEACHING_SOURCE: join(process.env.LOCALAPPDATA,
+        ...((browser?.mode === 'preflight' || liveMode(browser?.mode)) && { TEACHING_SOURCE: join(process.env.LOCALAPPDATA,
           'DSH-Teaching-Walkthrough/home/profiles/teaching-walkthrough/cordis.patch.yml') }),
-        ...(browser?.mode === 'live' && { TEACHING_OPENDESIGN_API_KEY: process.env.OPENDESIGN_API_KEY }),
+        ...(liveMode(browser?.mode) && { TEACHING_OPENDESIGN_API_KEY: process.env.OPENDESIGN_API_KEY }),
         DSH_HOME: home, DSH_PROFILE: profile, DSH_PROFILE_DIR: dir, DSH_TELEMETRY_DISABLED: '1' },
     })
     let port, outputDeadline, failure, visit, stopping = false, stage = '加载 Desktop'
@@ -126,8 +133,10 @@ async function launch(browser) {
       }
       if (Number.isInteger(message)) port = message
       else if ((prepare || check) && Number.isInteger(message?.models)) console.log('已由宿主核对模型与能力：', message.models)
-      else if (message?.failure) failure ??= message.failure
-      else if (typeof message === 'string') stage = message
+      else if (message?.failure) {
+        failure ??= message.failure
+        if (message.stop === true && browser?.mode === 'workspace') stop()
+      } else if (typeof message === 'string') stage = message
       if (!manual || stopping || message !== ready) return
       // Only expose the login link once checks have passed. The pipe also handles
       // output buffered before the ready message, without parsing the URL.
@@ -149,6 +158,14 @@ async function launch(browser) {
         const detail = stage === '完成' ? '' : stage + '；'
         throw Error(`隔离 Web 未通过：${detail}${failure ?? '子进程提前退出'}（${signal ?? `退出码 ${code}`}）`)
       }
+      if (browser?.mode === 'local') {
+        checkLocal(join(work, workspaceFolder))
+        console.log('通过：原生写入返回 FS_NOT_REGULAR_FILE，目录和原始记录未变。')
+      }
+      if (browser?.mode === 'workspace') {
+        checkWorkspace(join(work, workspaceFolder), final)
+        console.log('通过：两份输入未变，最终报告已核对。')
+      }
       if (check) {
         const after = lstatSync(patch)
         assert.ok(before.size === after.size && before.mtimeMs === after.mtimeMs, '走查配置发生变化')
@@ -160,7 +177,7 @@ async function launch(browser) {
       process.off('SIGINT', stop)
     }
   } finally {
-    if (!persistent) clean(root, dir, pkg)
+    if (!persistent) clean(root, dir, pkg, browser?.mode)
   }
   console.log('DSH', manifest.engines.dsh, '已确认端口关闭。', persistent ? '保留独立走查配置。' : '客户端资源、匿名拒绝通过。已清理临时目录。')
 }
@@ -205,8 +222,10 @@ async function verify() {
   if (browser) {
     process.send('隔离浏览器配置')
     extra.push({ id: 'workspace-controller', config: { documentsDirectory: process.cwd() } })
-    if (process.argv[3] !== 'offline') {
-      const { browserProfile } = await import('./browser-profile.mjs')
+    if (process.argv[3] === 'local') {
+      extra.push({ id: 'llm-pi-ai', disabled: true },
+        { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: localRoute })
+    } else if (process.argv[3] !== 'offline') {
       const selected = await browserProfile(req, layers, process.argv[3])
       providers = selected.providers
       extra.push(...selected.overlay)
@@ -223,6 +242,22 @@ async function verify() {
   const { ctx, shutdown } = await runProfile({ profile, args: ['--no-open', '--host', bind, '--port', '0'],
     patchFiles: [overlay], environment: createLaunchEnvironmentSnapshot(layers) })
   try {
+    let policy
+    if (browser && process.argv[3] === 'local') {
+      process.send('注册本地内存模型')
+      const { LlmAdapter } = await load('dsh-llm')
+      policy = localFiles(ctx, LlmAdapter, join(process.cwd(), workspaceFolder))
+    }
+    if (browser && process.argv[3] === 'workspace') {
+      process.send('多文件走查范围核对')
+      const folder = join(process.cwd(), workspaceFolder)
+      checkWorkspace(folder)
+      policy = workspacePolicy(ctx, folder, () => {
+        if (process.connected) process.send({ failure: '多文件工具失败或范围不符', stop: true })
+      })
+      ctx.tools.guard(policy.guard)
+      ctx.on('tools/result', policy.result)
+    }
     process.send('本机监听地址')
     assert.equal(ctx.webServer.host, bind)
     process.send('禁用远程授权')
@@ -280,6 +315,7 @@ async function verify() {
       assert.ok(entry && URL.canParse(entry) && new URL(entry).origin === origin, '缺少有效的同源登录入口')
       process.send({ entry }) // Private IPC only. Never print the handoff or save browser state.
       await stopped
+      policy?.complete()
     }
     if (manual) { process.send(ready); await stopped }
     process.send('关闭 Web')

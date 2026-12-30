@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { added, fragment, messageBody, callBody, definitionBody, safeName, reviewedBody, bodyMeta, bodyPage } from '../probe/evidence.mjs'
+import { added, fragment, messageBody, callBody, definitionBody, safeName, reviewedBody,
+  workspaceName, workspaceBody, bodyMeta, bodyPage } from '../probe/evidence.mjs'
 import { observe } from '../probe/observe.mjs'
 import { call, result, event, end } from '../examples/events.mjs'
 
@@ -35,6 +36,60 @@ function readPages(value) {
     return part.text
   }).join('')
 }
+
+test('工作区只接受原样的安全相对名，逐级检查隐藏、敏感和禁露名称', () => {
+  const longest = '🧪'.repeat(120)
+  for (const name of ['.', '甲组/第 2 次试验/强度 32.6 MPa.csv', 'src/index.js', longest]) {
+    assert.equal(workspaceName(name), name)
+  }
+  for (const name of [null, '', longest + '1', '/tmp/x', '//server/share', 'C:/x', 'a\\b', 'a:b', 'a/',
+    'a//b', 'a/./b', '../a', 'a/.. /b', 'a/%2e%2e/b', 'a/~/b', 'a/ b', 'a/b.', 'a/NUL.txt', 'COM¹',
+    'a\0b', 'a\nb', '破损\ud800', 'a\u202eb', '.env.local', 'test/.git/config', '.ssh/id_rsa', 'a/id_ed25519',
+    'config.local.json', 'a/credentials/b', 'a/private-key.txt', 'a/secrets.yml', 'a/access_token.txt',
+    'a/cert.PEM.bak', 'a/私钥.txt', 'a/OpenAI.txt', 'a/Claude Code/结果', 'a/13800000000_试验.csv',
+    'a/name@example.invalid', 'sk-PRIVATE123456.txt']) assert.equal(workspaceName(name), undefined, name)
+})
+
+test('已核工作区正文与差异在分页和截断前整体遮盖，保留读数和单位', () => {
+  const reading = '强度 32.6MPa，提高 12.4%'
+  const text = '数据\n'.padEnd(4092, ' ') + 'api_key=PRIVATE\n' +
+    '- -----BEGIN OPENSSH PRIVATE KEY-----\n- ' + 'PRIVATE'.repeat(1000) + '\n- -----END OPENSSH PRIVATE KEY-----\n' +
+    '+ 口令：“demo PRIVATE”，/home/PRIVATE/a，https://PRIVATE.invalid/，ChatGPT，' + reading
+  const value = workspaceBody(text)
+  assert.ok(value.masked && !value.truncated)
+  const clean = readPages(value)
+  assert.doesNotMatch(clean, /PRIVATE|ChatGPT|https?:|\/home\//i)
+  assert.ok(clean.startsWith('数据') && clean.endsWith(reading))
+  for (const partial of ['字'.repeat(131050) + '-----BEGIN PRIVATE KEY-----\nPRIVATE',
+    'PRIVATE\n-----END RSA PRIVATE KEY-----\n', 'C:\\My Files\\PRIVATE.txt 1/2']) {
+    const value = workspaceBody(partial)
+    assert.ok(value.masked)
+    assert.doesNotMatch(readPages(value), /PRIVATE/)
+  }
+  assert.ok(workspaceBody('C:\\My Files\\PRIVATE.txt 1/2').text.endsWith('1/2'))
+  assert.equal(workspaceBody('字'.repeat(150000)).truncated, true)
+  assert.equal(readPages(workspaceBody('')), '')
+  for (const invalid of [null, {}, 'x\0y', 'x'.repeat(300000)]) assert.equal(workspaceBody(invalid), undefined)
+})
+
+test('实时和历史工具调用均不开放路径、写改内容、补丁、搜索词或命令，仅读取保留安全行窗', () => {
+  const args = { file_path: 'PRIVATE.txt', path: 'PRIVATE', content: 'PRIVATE', old_string: 'PRIVATE',
+    new_string: 'PRIVATE', input: 'PRIVATE', command: 'PRIVATE', pattern: 'PRIVATE', include: 'PRIVATE',
+    description: 'PRIVATE', extra: { offset: 'PRIVATE' }, offset: 2, limit: 3 }
+  for (const name of ['read', 'read_image', 'write', 'edit', 'apply_patch', 'glob', 'grep', 'pwsh', 'bash', 'present']) {
+    const call = { type: 'tool-call', id: 'PRIVATE', name, arguments: JSON.stringify(args) }
+    const history = message('assistant', 'model', block('32.6 MPa'), call, block('12.4%'))
+    const direct = callBody(call), nested = messageBody(history)
+    assert.ok(direct.masked && nested.masked)
+    assert.deepEqual(JSON.parse(readPages(direct)), { name, arguments: name === 'read' ? { offset: 2, limit: 3 } : {} })
+    const text = readPages(nested)
+    assert.doesNotMatch(text, /PRIVATE|file_path/)
+    assert.ok(text.startsWith('32.6 MPa') && text.includes(direct.text) && text.endsWith('12.4%'))
+  }
+  const invalid = { name: 'read', arguments: '{"offset":"PRIVATE","limit":{"value":"PRIVATE"}}' }
+  assert.deepEqual(JSON.parse(callBody(invalid).text).arguments, {})
+  assert.equal(callBody({ name: 'write', arguments: '["PRIVATE"]' }), undefined)
+})
 
 test('模拟：跨块和跨页的敏感值先遮盖，长指令首尾、段落、工程读数及空正文保留', () => {
   const first = 'Keep these rules.\n'.padEnd(4095, '.') + '🧪'

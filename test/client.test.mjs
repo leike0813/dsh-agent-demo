@@ -7,14 +7,12 @@ import { observe } from '../probe/observe.mjs'
 import { teaching } from '../probe/teaching.mjs'
 
 // Run the classic script's non-browser branch. No React, layout or DOM substitute.
-const { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, navigate, playback, partChanges,
-  checkPage, through, compressionAt, readingAt } = runInNewContext(
+const { open, eligible, send, presentation, pin, position, workspacePermission, validate, timeline, focus, navigate, playback, partChanges,
+  checkPage, through, compressionAt, readingAt, handoff, toolAction } = runInNewContext(
   await readFile(new URL('../probe/client.js', import.meta.url), 'utf8'),
   { AbortController, AbortSignal, setTimeout, clearTimeout, crypto, TextEncoder })
 
-test('只允许明确的别名与行号；版本、正文范围、字段及引用在显示前核对', async () => {
-  assert.equal(choices('实验记录：2,3')[0].lines[1], 3)
-  for (const text of ['../样例:2', '样例:0', '样例:2,2', '样例：1\n样例：2']) assert.equal(choices(text), null)
+test('旧协议版本、正文范围、字段及引用在显示前核对', async () => {
   const content = { version: 1, dialogue: true, context: true, materials: [] }
   const { view } = update()
   Object.assign(view, { version: 1, fragments: [{ id: 0, source: '提问', text: '七加三等于几？', partial: false }],
@@ -150,6 +148,158 @@ test('播放按实际停留逐步前进，刷新不重置，追赶与撤回不�
 })
 
 const rich = { version: 2, dialogue: true, context: true, verifiedAdditions: true, materials: [] }
+
+// Synthetic v3 projection. A file excerpt and the tool's actual message are
+// different versions; only the latter appears in the subsequent input.
+function workspaceView() {
+  const body = id => ({ id, pages: 1, masked: false, truncated: false })
+  const pending = { id: 1, op: 'read', state: 'pending', offset: 2, limit: 10 }
+  const read = { ...pending, name: '甲组/数据.txt', id: 3, state: 'ok', limit: 1, partial: true, body: body(10) }
+  const other = { ...pending, id: 2, name: '乙组/数据.txt' }
+  const edit = { id: 3, op: 'edit', name: read.name, state: 'pending' }
+  const records = []
+  function add(kind, fields) {
+    records.push({ seq: records.length, kind, turn: 1, ms: 1, visibility: '隐藏', ...fields })
+  }
+  add('turn_started')
+  add('tool_request', { call: 1, step: 1, activities: [pending] })
+  add('tool_request', { call: 2, step: 1, activities: [other] })
+  add('tool_result_failure', { call: 2, step: 1, requestSeq: 2, activities: [{ ...other, state: 'missing' }] })
+  add('tool_result_success', { call: 1, step: 1, requestSeq: 1, activities: [{ ...read, replaces: 1 }], body: body(11) })
+  add('tool_request', { call: 3, step: 2, activities: [edit] })
+  add('tool_result_success', { call: 3, step: 2, requestSeq: 5, activities: [
+    { ...edit, state: 'ok', body: body(12) }, { id: 4, op: 'delete', state: 'skipped' }] })
+  add('tool_request', { call: 4, step: 2, name: 'measure' })
+  add('tool_result_unknown', { call: 4, step: 2, requestSeq: 7 })
+  add('model_reply', { step: 3 })
+  add('turn_ended')
+  add('turn_started', { turn: 2 })
+  const part = { id: 1, role: 'tool', source: '工具返回', seq: 4, body: body(11) }
+  return { source: '实测', version: 3, windowed: false, fragments: [], records, gaps: [], stopped: false,
+    coverage: '局部', requestInclusion: '未知', latestSeq: 11,
+    requests: [{ id: 1, after: 4, turn: 1, step: 2, coverage: '完整', parts: [part] }] }
+}
+
+test('工作区协议拒绝越权、越界、错配及以文件片段冒充实际输入', async () => {
+  const view = workspaceView()
+  await validate(view, workspacePermission)
+  for (const permission of [rich, { ...workspacePermission, materials: [] }, { ...workspacePermission, workspace: false }]) {
+    await assert.rejects(validate(view, permission))
+  }
+  for (const name of ['', '.', '..', '/tmp', 'C:/a', 'a\\b', 'a//b', 'a/../b', 'a/.env', 'a/%2f', 'a/CON.txt',
+    'a/\u202eabc', 'a/．．/b', 'x'.repeat(241)]) {
+    const packet = workspaceView()
+    packet.records[2].activities[0].name = name
+    if (name === '.') await validate(packet, workspacePermission)
+    else await assert.rejects(validate(packet, workspacePermission))
+  }
+  for (const change of [
+    (r, a) => { a.id = 2 ** 53 }, (r, a) => { a.op = 'raw' }, (r, a) => { a.state = 'pending' },
+    (r, a) => { a.partial = false }, (r, a) => { a.offset = 0 }, (r, a) => { a.limit = -1 }, (r, a) => { a.raw = 'X' },
+    (r, a) => { a.replaces = 2 }, (r, a) => { a.body.pages = 34 }, (r, a) => { delete a.name },
+    (r, a) => { r[1].activities[0].body = a.body }, r => { r[1].activities[0].state = 'ok' },
+    r => { r[1].activities[0].replaces = 2 }, r => { r[3].activities[0].body = r[4].body },
+    r => { r[4].activities = [] }, r => { r[4].activities = Array(33).fill(r[4].activities[0]) },
+    r => { r[4].requestSeq = 2 }, r => { r[4].added = true }, r => { r[0].activities = r[1].activities },
+    r => { r[3].error = '文件未找到' }, r => { r[8].body = r[4].body }, r => { delete r[4].activities },
+    (r, a, v) => { v.requests[0].parts[0].body = a.body }, (r, a, v) => { v.requests[0].parts[0].body.masked = true },
+    r => { delete r[2].activities }, (r, a, v) => { v.stopped = true; v.requests = [] },
+  ]) {
+    const packet = workspaceView()
+    change(packet.records, packet.records[4].activities[0], packet)
+    await assert.rejects(validate(packet, workspacePermission))
+  }
+  const full = workspaceView()
+  full.requests = []
+  full.records = Array.from({ length: 16 }, (_, i) => ({ ...view.records[1], seq: i, call: i + 1,
+    activities: Array.from({ length: 32 }, (_, n) => ({ id: i * 32 + n + 1, op: 'patch', state: 'pending' })) }))
+  full.latestSeq = 15
+  await validate(full, workspacePermission)
+  full.records.push({ ...view.records[1], seq: 16, call: 17 }); full.latestSeq++
+  await assert.rejects(validate(full, workspacePermission))
+})
+
+test('资源按帧和编号归并：逆序返回、请求改名、同名文件、后续修改与跨轮回放', () => {
+  const records = timeline(workspaceView())
+  const at = seq => through(records, records.findIndex(r => r.seq === seq))
+  const frame = seq => focus(at(seq))
+  const latest = seq => frame(seq).resources[0].history.at(-1).item
+  assert.equal(frame(0).resources.length, 0)
+  assert.equal(latest(1).state, 'pending')
+  assert.equal(latest(1).name, undefined)
+  assert.equal(latest(1).body, undefined)
+  assert.equal(latest(3).state, 'missing')
+  assert.equal(frame(3).resources[1].id, 1)
+  assert.equal(latest(4).body.id, 10)
+  assert.equal(frame('R1').assembled.request.parts[0].body.id, 11)
+  assert.equal(frame(4).tool.body.id, 11)
+  assert.equal(latest(5).body, undefined)
+  const end = frame(10)
+  assert.deepEqual(Array.from(end.resources, r => r.id), [4, 3, 2])
+  assert.equal(end.resources[0].history[0].item.state, 'skipped')
+  assert.equal(end.resources[2].history.at(-1).item.state, 'missing')
+  assert.equal(frame(11).resources.length, 0)
+  const state = navigate({ fixed: null }, { type: 'resource', seq: 1, index: 0 }, records)
+  assert.equal(state.fixed, null)
+  const detail = readingAt(state.reading, end, at(10))
+  assert.equal(detail.id, 3)
+  assert.equal(detail.entry.item.body.id, 12)
+  const fromCall = navigate(state, { type: 'resource', seq: 4, index: 0, exact: true }, records)
+  assert.equal(fromCall.fixed, null)
+  assert.equal(readingAt(fromCall.reading, end, at(10)).entry.item.body.id, 10)
+  assert.deepEqual(Array.from(detail.history, e => [e.row.call, e.item.body?.id]), [[1, undefined], [1, 10], [3, undefined], [3, 12]])
+  assert.equal(readingAt(state.reading, frame(11), records), undefined)
+  const seek = navigate(state, { type: 'seek', seq: 1 }, records)
+  const past = through(records, position({ records }, seek.fixed).index)
+  assert.equal(focus(past).resources.length, 1)
+  assert.equal(readingAt(seek.reading, focus(past), past).activities[0].state, 'pending')
+  const expired = at(10).slice(5)
+  assert.equal(readingAt(state.reading, focus(expired), expired), undefined)
+  const withdrawn = at(10).map(r => ({ ...r, activities: undefined }))
+  assert.equal(readingAt(state.reading, focus(withdrawn), withdrawn), undefined)
+  assert.equal(navigate(seek, { type: 'live' }, records).fixed, null)
+})
+
+test('只有证实的文件影响产生对应交接；轮末未返回不补造结果', async () => {
+  const { records } = workspaceView()
+  assert.equal(handoff(records[1]), undefined)
+  assert.equal(handoff(records[4]), 'space')
+  assert.equal(handoff(records[6]), 'tool')
+  assert.notEqual(toolAction(records[6]).mark, 'ok')
+  for (const [state, message] of [['failed', /部分失败/], ['unknown', /未确认/]]) {
+    const packet = workspaceView()
+    const batch = packet.records[6]
+    batch.activities.splice(1, 0, { id: 5, op: 'edit', state }, { id: 6, op: 'write', state: 'ok' })
+    await validate(packet, workspacePermission)
+    assert.match(toolAction(batch).title, message)
+    assert.notEqual(toolAction(batch).mark, 'ok')
+    assert.equal(handoff(batch), 'tool')
+  }
+  for (const state of ['denied', 'cancelled', 'unknown', 'skipped', 'failed', 'missing']) {
+    const packet = workspaceView()
+    const result = packet.records[3]
+    result.kind = state === 'unknown' ? 'tool_result_unknown' : 'tool_result_failure'
+    result.activities[0].state = state
+    await validate(packet, workspacePermission)
+    assert.equal(handoff(result), undefined)
+    if (state === 'denied' || state === 'cancelled') {
+      assert.match(toolAction(result).title, state === 'denied' ? /拒绝/ : /取消/)
+      assert.notEqual(toolAction(result).mark, 'fail')
+    }
+  }
+  const partial = records.slice(0, 7)
+  partial[5].activities.push({ id: 9, op: 'move', state: 'pending' })
+  assert.equal(focus(partial.slice(0, 6)).resources[0].history[0].item.state, 'pending')
+  assert.equal(focus(partial).resources.find(r => r.id === 9).history[0].item.state, 'unknown')
+  for (const kind of ['turn_ended', 'turn_canceled', 'turn_stopped']) {
+    const past = records.slice(0, 2)
+    const closed = focus([...past, { seq: 2, turn: 1, kind }]).resources[0]
+    assert.equal(closed.history.length, 1)
+    assert.equal(closed.history[0].item.state, 'unknown')
+    assert.equal(focus(past).resources[0].history[0].item.state, 'pending')
+  }
+})
+
 test('滚动 40 轮校验实际输入，旧位置不代选，历史定义不跟随配置，正文不互串', async () => {
   const session = { id: 'rolling', seq: 0 }, content = { ...rich, materials: new Map() }
   const scope = observe(session, 'control', true, content)

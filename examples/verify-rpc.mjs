@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { call, result, lines } from './events.mjs'
 import { tap } from '../probe/context.mjs'
 
 // Only the loopback carrier, registry and admitted owner are stand-ins. Use the
@@ -35,22 +34,34 @@ export async function transport(ctx, installConnection) {
       return
     }
     assert.ok(response.ok, '隔离示教通道拒绝 ' + method)
-    assert.ok(!/PRIVATE|teaching-[ab]|\.txt|local-test|fixture|请简短回答/.test(JSON.stringify(response.value)), '隔离响应含未授权内容')
+    assert.ok(!/PRIVATE|teaching-[ab]|dsh-teaching-|\.txt|local-test|fixture|请简短回答/.test(JSON.stringify(response.value)), '隔离响应含未授权内容')
     return response.value
   }
 }
 
-// Controlled, non-sensitive writes via actual Session.append, not model output.
-const surface = { surfaceOp: 'append' }
-function request(session, turn) {
-  return session.append('tool/call', { ...call(session.seq, 'PRIVATE-call').data, turn })
-}
-function reply(session, turn) {
-  const data = result(session.seq, 'PRIVATE-call').data
-  return session.append('tool/result', { ...data, turn, message: { ...data.message, id: 'tool-' + session.seq } }, surface)
+export async function readPages(send, reader, { body }) {
+  assert.ok(body && body.pages > 0 && body.pages <= 8 && !body.truncated)
+  let text = ''
+  for (let page = 0; page < body.pages; page++) {
+    const part = await send('page', { ...reader, id: body.id, page })
+    assert.ok(part.page === page && part.pages === body.pages && part.masked === body.masked && !part.truncated)
+    text += part.text
+  }
+  return text
 }
 
+// Controlled, non-sensitive writes via actual Session.append, not model output.
 export async function verifyRpc(ctx, installConnection, entry, b, target, restore) {
+  // Only the legacy synthetic suite needs to load the reviewed timetable.
+  const { call, result, lines } = await import('./events.mjs')
+  const surface = { surfaceOp: 'append' }
+  function request(session, turn) {
+    return session.append('tool/call', { ...call(session.seq, 'PRIVATE-call').data, turn })
+  }
+  function reply(session, turn) {
+    const data = result(session.seq, 'PRIVATE-call').data
+    return session.append('tool/result', { ...data, turn, message: { ...data.message, id: 'tool-' + session.seq } }, surface)
+  }
   const send = await transport(ctx, installConnection)
   const listeners = () => ['session/event', 'session/created', 'session/disposed'].map(name =>
     ctx.events.dispatch('emit', [name]).length)
@@ -230,14 +241,8 @@ export async function verifyModelContext(ctx, send, { LlmAdapter, createUserMess
     const { view, revision } = await send('watch', { ...reader, revision: previous })
     await validate(view, content)
     assert.ok(view.version === 2 && !view.stopped && !view.gaps.length && view.requests.length === 2)
-    async function read({ body }) {
-      assert.ok(body && body.pages > 0 && body.pages <= 8 && !body.truncated)
-      let text = ''
-      for (let page = 0; page < body.pages; page++) {
-        const part = await send('page', { ...reader, revision, id: body.id, page })
-        assert.ok(part.page === page && part.pages === body.pages && part.masked === body.masked && !part.truncated)
-        text += part.text
-      }
+    async function read(item) {
+      const text = await readPages(send, { ...reader, revision }, item)
       assert.ok(!/PRIVATE|Demo|\.csv/.test(text))
       return text
     }

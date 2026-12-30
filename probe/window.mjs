@@ -1,6 +1,6 @@
 import * as safe from './evidence.mjs'
 
-export const budget = Object.freeze({ requests: 32, parts: 512, total: 2048, bytes: 2 * 1024 * 1024 })
+export const budget = Object.freeze({ requests: 32, parts: 512, total: 2048, activities: 512, perEvent: 32, bytes: 2 * 1024 * 1024 })
 const index = n => Number.isSafeInteger(n) && n >= 0
 
 // One store per grant. Keys and values are already screened; neither messages
@@ -44,6 +44,7 @@ export function library() {
     for (const row of records) {
       mark(row)
       row.originals?.forEach(mark)
+      row.activities?.forEach(activity => { if (mark(activity)) activity.partial = true })
     }
     let previous
     for (const request of requests) {

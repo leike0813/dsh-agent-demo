@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import { teaching } from './teaching.mjs'
 
 const denied = { ok: false, error: { code: 'teaching/closed', message: '未授权或已结束', details: {} } }
@@ -7,8 +8,16 @@ const ok = value => ({ ok: true, value })
 const only = (input, ...keys) => Object.keys(input).every(key => keys.includes(key))
 const index = n => Number.isSafeInteger(n) && n >= 0
 
-// The page names reviewed lines; paths and fingerprints only come from local config.
+// Only legacy pages can name reviewed lines. A workspace grant never accepts
+// a path, a selection, or a partial set of permissions from the page.
 function grant(input, catalog) {
+  if (input?.version === 3) {
+    const fields = ['dialogue', 'context', 'verifiedAdditions', 'workspace']
+    if (Array.isArray(input) || Object.keys(input).length !== 5 || !Object.hasOwn(input, 'version') ||
+        !fields.every(key => Object.hasOwn(input, key) && input[key] === true)) return null
+    return { version: 3, dialogue: true, context: true, verifiedAdditions: true, workspace: true,
+      materials: new Map(), scope: undefined }
+  }
   if (!input || ![1, 2].includes(input.version) || !only(input, 'version', 'dialogue', 'context', 'materials', 'verifiedAdditions') ||
       input.version === 2 && !(input.dialogue === true && input.context === true && input.verifiedAdditions === true) ||
       Object.hasOwn(input, 'verifiedAdditions') && (!input.context || input.verifiedAdditions !== true) ||
@@ -54,6 +63,18 @@ function restored(session, cold) {
     (session.seq === cold.seq || session.seq === cold.seq + 1)
 }
 
+function sameDirectory(binding, cwd, host) {
+  return binding.cwd === cwd && binding.local === (host === undefined) &&
+    binding.hostId === host?.id && binding.hostCwd === host?.cwd
+}
+
+// The registry groups Sessions; it does not determine their execution roots.
+// Keep only the owning ids, never a workspace's membership or other projects.
+function project(services, id) {
+  const owner = services.registry.resolveBySession(id)
+  if (typeof owner?.id === 'string' && owner.id) return { id: owner.id, environment: owner.defaultEnvironmentId }
+}
+
 export function bridge(ctx, api, catalog = []) {
   // Only lease may own the observer. Dormant grants retain identity, not snapshots.
   const grants = new Map()
@@ -87,11 +108,24 @@ export function bridge(ctx, api, catalog = []) {
     return denied
   }
   function reset() { for (const run of grants.values()) close(run) }
+  function workspaceLost(services) { for (const run of grants.values()) if (run.services === services) close(run) }
+  function current(run) {
+    if (!grants.has(run.key) || !allowed(run.peer) || (ctx.sessions.get(run.id) ?? undefined) !== run.session ||
+        run.session && run.session.id !== run.id) return false
+    if (run.services) {
+      if (run.services !== api.workspace()) return false
+      const owner = project(run.services, run.id)
+      if (!owner || owner.id !== run.project.id || owner.environment !== run.project.environment) return false
+    }
+    if (!run.binding) return true
+    const directory = api.directory()
+    return sameDirectory(run.binding, directory.get(run.session), directory.host(run.session))
+  }
   function observing(owner) {
     const run = lease
     if (!run || run.session !== owner) return false
     try {
-      if (allowed(run.peer) && ctx.sessions.get(run.id) === owner) return true
+      if (current(run)) return true
     } catch { /* fail closed for this observer, not unrelated dormant grants */ }
     close(run)
     return false
@@ -114,16 +148,84 @@ export function bridge(ctx, api, catalog = []) {
     lease.pages = undefined
     lease.wake?.()
   }
+  async function resolveRoot(run, scope, signal) {
+    const { fs } = run.services
+    try {
+      const root = await fs.resolve(run.binding.cwd, { signal })
+      if (signal.aborted) return
+      if (!current(run)) return close(run)
+      const info = await fs.stat(root, signal)
+      if (signal.aborted) return
+      if (!current(run)) return close(run)
+      const cwd = fs.processPath(root)
+      if (info?.type === 'directory' && isAbsolute(cwd) && !/^[\\/]{2}/.test(cwd) &&
+          typeof root.targetKey === 'string' && root.targetKey && typeof fs.contains === 'function') {
+        Object.assign(scope, { fs, root, cwd })
+        return
+      }
+    } catch { /* No fallback path or retry on this grant. Dialogue remains available. */ }
+    run.content.scope = undefined
+  }
+  function bind(run) {
+    if (run.content?.version !== 3 || !run.session || run.binding) return
+    try {
+      // Even anonymous-only grants can distinguish the initial same-directory
+      // commit from a move when the directory projection is available.
+      const directory = api.directory()
+      const cwd = directory.get(run.session), host = directory.host(run.session)
+      run.binding = { cwd, local: host === undefined, hostId: host?.id, hostCwd: host?.cwd }
+      if (!run.services || !run.binding.local || !isAbsolute(cwd) || /^[\\/]{2}/.test(cwd)) return
+      const control = new AbortController(), cancel = () => control.abort()
+      run.off.push(cancel)
+      // Install the observer synchronously on cold activation. Only this scope
+      // may acquire a root, and only after metadata and identity both agree.
+      run.content.scope = {}
+      const expired = new Promise(resolve => control.signal.addEventListener('abort', () => {
+        run.content.scope = undefined
+        resolve()
+      }, { once: true }))
+      const timeout = setTimeout(cancel, 1200)
+      run.resolving = Promise.race([resolveRoot(run, run.content.scope, control.signal), expired])
+        .finally(() => clearTimeout(timeout))
+    } catch { /* A missing directory service cannot grant file access. */ }
+  }
+  function reserveWorkspace(run) {
+    const services = api.workspace?.()
+    if (services) {
+      try { run.project = project(services, run.id) } catch { /* dialogue only */ }
+      if (run.project) run.services = services
+    }
+    run.off.push(ctx.on('session/event', (owner, event) => {
+      try {
+        if (!grants.has(run.key) || owner !== run.session || event.type !== 'workspace-root/change') return
+        // The first default-directory commit can repeat the selected root.
+        // Inspect each committed change, not just the final state of a batch.
+        if (!run.binding || !sameDirectory(run.binding, event.data.cwd, event.data.host) || !current(run)) close(run)
+      } catch { close(run) }
+    }))
+    run.off.push(ctx.on('workspace/session-deleted', change => {
+      try { if (change.sessionIds.includes(run.id)) close(run) } catch { close(run) }
+    }))
+    if (!run.project) return
+    run.off.push(ctx.on('domain/changed', change => {
+      try {
+        if (change.domain !== 'workspace' || change.table !== 'workspaces' || change.key !== run.project.id) return
+        // The durable event precedes the registry entity's in-memory update.
+        if (change.operation !== 'put' || change.value.defaultEnvironmentId !== run.project.environment ||
+            !Array.isArray(change.value.sessionIds) || !change.value.sessionIds.includes(run.id)) close(run)
+      } catch { close(run) }
+    }))
+  }
   function connect(run, session) {
     if (lease !== run) return
-    if (!allowed(run.peer) || session.id !== run.id || ctx.sessions.get(run.id) !== session ||
-        run.session !== session || (run.cold && (!restored(session, run.cold) || session.seq !== run.initialSeq)) ||
-        !api.attach(session, run.material, '实测', run.content, ctx.sessions)) return close(run)
+    if (!current(run) || run.session !== session ||
+        run.cold && (!restored(session, run.cold) || session.seq !== run.initialSeq)) return close(run)
+    if (!api.attach(session, run.material, '实测', run.content, ctx.sessions)) return close(run)
     run.cold = undefined
     run.phase = 'connected'
     notify(session)
   }
-  // Guard identity even during the asynchronous read. No event subscription until start.
+  // Guard identity during prepare and dormancy without collecting activity.
   function reserve(run) {
     run.off.push(ctx.on('session/disposed', session => {
       try {
@@ -140,14 +242,16 @@ export function bridge(ctx, api, catalog = []) {
         }
         run.session = session
         run.initialSeq = session.seq
-        if (run.phase === 'waiting') connect(run, session)
-        else if (run.phase === 'dormant' && run.cold) {
-          if (!restored(session, run.cold)) return close(run)
-          run.cold = undefined
+        if (run.cold) {
+          if (!restored(session, run.cold) || !current(run)) return close(run)
+          bind(run)
+          if (run.phase === 'dormant') run.cold = undefined
         }
+        if (run.phase === 'waiting') connect(run, session)
       } catch { close(run) }
     }))
     run.session = ctx.sessions.get(run.id) ?? undefined
+    if (run.content?.version === 3) reserveWorkspace(run)
   }
   function start(run) {
     lease = run
@@ -187,7 +291,7 @@ export function bridge(ctx, api, catalog = []) {
         if (!api.available()) return denied
         const content = contentMode ? grant(input.content, catalog) : undefined
         if (contentMode && !content) return denied
-        run = lease = { id, peer, content, modern: content?.version === 2, epoch: 0,
+        run = lease = { id, peer, content, modern: content?.version >= 2, epoch: 0,
           material: content ? 'control' : allowApprovedLine ? 'A' : 'B', key: randomUUID(), revision: 0, off: [] }
         grants.set(run.key, run)
         run.cancel = () => close(run)
@@ -205,14 +309,23 @@ export function bridge(ctx, api, catalog = []) {
             run.wake = undefined
             signal.removeEventListener('abort', run.cancel)
           }
-          if (!run.cold || lease !== run || signal.aborted || !allowed(peer)) return close(run)
+          if (!run.cold || lease !== run || signal.aborted || !current(run)) return close(run)
+          if (run.session && !restored(run.session, run.cold)) return close(run)
         } else if (run.session.id !== id || !index(run.session.seq)) return close(run)
+        bind(run)
+        if (run.resolving) {
+          // A live session can finish metadata checks before the UI reports
+          // readiness. Never wait from a Session or tool notification.
+          signal.addEventListener('abort', run.cancel, { once: true })
+          try { await run.resolving } finally { signal.removeEventListener('abort', run.cancel) }
+          if (signal.aborted || lease !== run || !current(run)) return close(run)
+        }
         return ok({ key: run.key })
       }
       run = grants.get(input.key)
       if (!run || run.peer !== peer) return denied
       if (method === 'stop' && only(input, 'key')) { close(run); return ok(null) }
-      if ((ctx.sessions.get(run.id) ?? undefined) !== run.session) return close(run)
+      if (!current(run)) return close(run)
       if (method === 'start' && !run.phase && only(input, 'key')) {
         start(run)
         if (run.modern) run.reader = randomUUID()
@@ -238,15 +351,16 @@ export function bridge(ctx, api, catalog = []) {
         return ok(null)
       } else if (run.modern && method === 'page' && only(input, 'key', 'reader', 'revision', 'id', 'page')) {
         if (input.revision !== run.revision || !run.pages?.has(input.id) || !index(input.page)) return denied
-        const result = api.page(input.id, input.page)
-        return result ? ok(result) : denied
+        const result = await api.page(input.id, input.page)
+        if (!current(run)) return close(run)
+        return result && !signal.aborted && input.reader === run.reader && input.revision === run.revision ? ok(result) : denied
       } else if (method === 'watch' && !run.wake && only(input, 'key', 'revision', ...(run.modern ? ['reader'] : [])) &&
           index(input.revision) && input.revision <= run.revision) {
         if (input.revision === run.revision) await wait(run, signal)
         if (run.modern && (signal.aborted || input.reader !== run.reader)) return denied
       } else return denied
       if (lease !== run) return denied
-      if (signal.aborted || !allowed(peer) || (ctx.sessions.get(run.id) ?? undefined) !== run.session) return close(run)
+      if (signal.aborted || !current(run)) return close(run)
       renew(run)
       const state = { phase: run.phase, revision: run.revision }
       if (run.modern) {
@@ -255,12 +369,16 @@ export function bridge(ctx, api, catalog = []) {
       }
       if (run.phase === 'connected' && input.revision !== run.revision) {
         state.view = run.full ?? teaching(api.snapshot(), run.content)
-        if (state.view?.source !== '实测' || run.modern && state.view.version !== 2) return close(run)
+        if (state.view?.source !== '实测' || run.modern && state.view.version !== run.content.version || !current(run)) return close(run)
         if (run.modern) {
           // Never allow enumeration of bodies missing from this reader's projection.
           run.pages = new Set()
           const include = row => { if (index(row.body?.id) && row.body.id) run.pages.add(row.body.id) }
-          for (const row of state.view.records) { include(row); row.originals?.forEach(include) }
+          for (const row of state.view.records) {
+            include(row)
+            row.originals?.forEach(include)
+            row.activities?.forEach(include)
+          }
           for (const request of state.view.requests) request.parts.forEach(include)
         }
         if (run.content && state.view.stopped && !run.full) {
@@ -271,6 +389,6 @@ export function bridge(ctx, api, catalog = []) {
       return ok(state)
     } catch { return close(run) }
   }
-  return { handle, reset, observing, occupied: () => grants.size > 0, notify,
+  return { handle, reset, workspaceLost, observing, occupied: () => grants.size > 0, notify,
     dispose() { disposed = true; reset() } }
 }

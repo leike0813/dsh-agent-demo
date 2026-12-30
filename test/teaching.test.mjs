@@ -7,6 +7,35 @@ import { lines, event, call, result, end } from '../examples/events.mjs'
 const owner = { id: 'PRIVATE-session', seq: 0 }
 const full = { version: 2, context: true, dialogue: true, materials: new Map(), verifiedAdditions: true }
 
+test('工作区协议只投影已配对的安全活动，单项未确认不撤回其他结果或升级旧许可', () => {
+  const content = { ...full, version: 3, workspace: true }
+  const scope = observe(owner, 'control', true, content)
+  const uncertain = result(4, 'b')
+  delete uncertain.data.message.isError
+  for (const entry of [event(0, 'turn/start'), call(1, 'a'), result(2, 'a', true), call(3, 'b'), uncertain, call(5, 'c'), end(6)]) {
+    scope.accept(owner, entry)
+  }
+  const snapshot = scope.snapshot()
+  const row = snapshot.records[2]
+  Object.assign(row.activities[0], { path: 'PRIVATE', name: '../PRIVATE', body: { id: 1, pages: 1, masked: false, truncated: false } })
+  const view = teaching(snapshot, content)
+  assert.deepEqual(view.gaps, [])
+  assert.equal(view.records[2].kind, 'tool_result_failure')
+  assert.equal(view.records[2].activities[0].body, undefined)
+  assert.equal(view.records[4].kind, 'tool_result_unknown')
+  assert.equal(view.records[4].requestSeq, 3)
+  assert.equal(view.records[5].activities[0].state, 'pending')
+  assert.equal(view.records[6].missingPendingResult, true)
+  assert.doesNotMatch(JSON.stringify(view), /PRIVATE/)
+  assert.equal(teaching(snapshot, full), null)
+  assert.equal(teaching(snapshot, { ...content, workspace: false }), null)
+  assert.equal(observe(owner, 'control', true, { ...content, materials: new Map([['x', {}]]) }), null)
+  row.activities[0].replaces = 999
+  assert.equal(teaching(snapshot, content), null)
+  scope.accept(owner, event(7, 'turn/start', { turn: 2 }))
+  assert.equal(teaching(scope.snapshot(), content).records[2].kind, 'tool_result_failure')
+})
+
 function recording() {
   const scope = observe(owner, 'control', true, full)
   let seq = 0, step = 0

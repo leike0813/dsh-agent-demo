@@ -1,21 +1,40 @@
 import { createHash } from 'node:crypto'
 
 // Only after source and block checks. Never scan a whole request for secrets.
-const credentials = /((?:api[-_ ]?key|(?:access|refresh|auth)[-_ ]?token|\btoken|password|passwd|secret|authorization|密钥|口令|令牌|密码|验证码|身份证号?)['"`”]?\s*(?:[:：=]|是|为)\s*)(?:(?:bearer|basic)\s+)?(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|“[^”\n]*”|‘[^’\n]*’|[^\s,;，；。！？、）)\]}]+)/giu
+const keyMarker = /-----(BEGIN|END) (?:[A-Z0-9-]+ )?PRIVATE KEY(?: BLOCK)?-----/giu
+const credentials = /((?:(?:api|private|access)[-_ ]?key(?:[-_ ]?id)?|token|password|passwd|passphrase|secret|authorization|cookie|密钥|私钥|口令|令牌|密码|验证码|身份证号?)['"`”]?\s*(?:[:：=]|是|为)\s*)(?:(?:bearer|basic)\s+)?(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|“[^”\n]*”|‘[^’\n]*’|[^\s,;，；。！？、）)\]}]+)/giu
 const tokens = /\b(?:bearer\s+[\w.+/=-]+|(?:sk|pk|ghp|github_pat|xox[baprs])[-_][\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/giu
 const links = /(?:\b(?:https?|ftp|file):\/\/|\bwww\.)[^\s<>"'`，。！？；、（）【】”’]+/giu
-const quotedPaths = /(["'`“‘])(?:[a-z]:[\\/]|\\\\|~?\/)[^\n\r"'`”’]+["'`”’]/giu
+const quotedPaths = /["'`“‘](?:[a-z]:[\\/]|\\\\|~[\\/]|\/)[^\n\r"'`”’]+["'`”’]/giu
 // JSON.parse removes the surrounding quotes, including for paths with spaces.
 const pathValue = /^(?:[a-z]:[\\/]|\\\\|~?\/|\.\.?[\\/])/iu
-const paths = /(?:[a-z]:[\\/]|\\\\|~\/|\/(?:home|Users|root|private|tmp|var|mnt|opt|etc)\/)[^\s"'`<>|,;，。！？；、（）”’]*/giu
+const paths = /(?:[a-z]:[\\/]|\\\\|~[\\/]|(?<![\w./])\/[^\s/"'`<>|,;，。！？；、（）”’]+\/)[^\s"'`<>|,;，。！？；、（）”’]*(?:[ \t]+[^\s\\"'`<>|,;，。！？；、（）”’]*\\[^\s"'`<>|,;，。！？；、（）”’]*)*/giu
 const email = /[\w.+-]{1,64}@[\w.-]+\.[a-z]{2,}\b/giu
-const phones = /(?<![\w.])(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\w|\.\d)|(?:电话|手机|联系方式)[:： ]*\+?\d[\d -]{6,}\d/gu
+const phones = /(?<![a-z0-9.])(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?![a-z0-9]|\.\d)|(?:电话|手机|联系方式)[:： ]*\+?\d[\d -]{6,}\d/giu
 // R6: match names, not arbitrary English units or mathematical notation.
-const excluded = /(?<![a-z0-9])(?:open[ -]?ai|chat[ -]?gpt|gpt(?:-?\d[\w.-]*)?|anthropic|claude|codex|gemini|google|copilot|cursor|windsurf|open[ -]?code|aider|mistral|llama|grok|xai|meta ai|perplexity|cohere|github copilot|amazon bedrock|microsoft azure)(?![a-z0-9])|谷歌|微软|亚马逊/giu
+const excluded = /(?<![a-z0-9])(?:open[ _-]?ai|chat[ _-]?gpt|gpt(?:-?\d[\w.-]*)?|anthropic|claude|codex|gemini|google|copilot|cursor|windsurf|open[ _-]?code|aider|mistral|llama|grok|xai|meta[ _-]?ai|perplexity|cohere|github copilot|amazon bedrock|microsoft azure)(?![a-z0-9])|谷歌|微软|亚马逊/giu
+
+// A read window or diff can start or end inside a private key.
+function maskKeys(text) {
+  let clean = '', from = 0, inside = false
+  for (const marker of text.matchAll(keyMarker)) {
+    if (marker[1].toUpperCase() === 'BEGIN') {
+      if (!inside) clean += text.slice(from, marker.index)
+      inside = true
+    } else {
+      clean += '【凭据】'
+      from = marker.index + marker[0].length
+      inside = false
+    }
+  }
+  return clean + (inside ? '【凭据】' : text.slice(from))
+}
 
 function scrub(text) {
   let clean = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b\u202a-\u202e\u2066-\u2069\ufeff]/gu, '')
-    .replace(/<(recent-messages|runtime-context|tool[-_]result|reasoning|system-reminder)\b[^<>]*>[\s\S]*?(?:<\/\1>|$)/giu, '【已遮盖】')
+  if (clean.includes('-----')) clean = maskKeys(clean)
+  clean = clean.replace(/<(recent-messages|runtime-context|tool[-_](?:call|result)|reasoning|system-reminder)\b[^<>]*>[\s\S]*?(?:<\/\1>|$)/giu, '【已遮盖】')
+    .replace(/<path>[^<>]*<\/path>/giu, '【本地路径】')
     .replace(credentials, '$1【已遮盖】').replace(tokens, '【凭据】')
     .replace(links, '【链接】').replace(quotedPaths, '【本地路径】').replace(paths, '【本地路径】')
   if (clean.includes('@')) clean = clean.replace(email, '【联系方式】')
@@ -35,7 +54,7 @@ export function fragment(id, source, text, limited = false) {
 const own = (object, key) => object && Object.getOwnPropertyDescriptor(object, key)?.value
 const maxInput = 256 * 1024, maxText = 128 * 1024, pageSize = 4096
 
-function publicText(block) {
+export function publicText(block) {
   if (own(block, 'type') === 'text' && Object.keys(block).every(k => k === 'type' || k === 'text')) {
     const text = own(block, 'text')
     if (typeof text === 'string') return text
@@ -109,6 +128,13 @@ export function reviewedBody(blocks, grant, range) {
   }
 }
 
+// The caller must verify the target first. Never clip a secret before screening it.
+export function workspaceBody(text) {
+  if (typeof text !== 'string' || text.length > maxInput || !text.isWellFormed() || text.includes('\0')) return
+  const clean = scrub(text)
+  return body(clean, clean !== text)
+}
+
 export function safeName(name) {
   if (typeof name !== 'string' || name.length > 128 || !name.trim() || /[\r\n]/u.test(name)) return
   if (pathValue.test(name.trimStart())) return '【本地路径】'
@@ -128,6 +154,26 @@ const fieldMaps = new Set(['properties', 'patternProperties', '$defs', 'definiti
 const values = new Set(['enum', 'const', 'default', 'examples', 'dependentRequired'])
 const confidential = /api[-_ ]?key|token$|password|passwd|secret|authorization|cookie|private[-_ ]?key|credential|密钥|口令|令牌|密码|验证码|身份证/iu
 const privateField = /^(?:reasoning|replayState|hidden|environment|env|runtime-context|tool[-_]?result|attachment|(?:file[-_]?)?path|cwd|workdir|headers)$/iu
+
+const device = /^(?:con|prn|aux|nul|conin\$|conout\$|com\d|lpt\d) *(?:\.|$)/iu
+const sensitiveFile = /(?:^|[ ._-])(?:env|config|kubeconfig|settings|appsettings|cordis|npmrc|netrc|auth|tokens?|passphrase|id_(?:rsa|dsa|ecdsa|ed25519|xmss)|authorized_keys|known_hosts|key(?:s|store)?|pem|ppk|pfx|p12|jks|kdbx?)(?:[ ._-]|$)|凭据|私钥|配置/iu
+
+// Display only: never normalize an untrusted path into an authorized one.
+export function workspaceName(relative) {
+  if (relative === '.') return relative
+  if (typeof relative !== 'string' || relative.length > 240 || !relative.isWellFormed()) return
+  for (const component of relative.split('/')) {
+    const part = component.normalize('NFKC')
+    if (!part || part !== part.trim() || part.startsWith('.') || part.endsWith('.') || part.startsWith('~') ||
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>:"/\\|?*]|%[\da-f]{2}/iu.test(part) || device.test(part) ||
+        sensitiveFile.test(part) || confidential.test(part) || scrub(part) !== part) return
+  }
+  return relative
+}
+
+// These calls can describe a target, not prove permission to display it. The
+// same allowlist applies to live calls and tool-call blocks in request history.
+const restrictedCalls = /(?:^|[.:/])(?:read|read_image|write|edit|apply_patch|present|glob|grep|web_search|pwsh|powershell|bash|shell|exec_command|job_output|job_kill)$|^multi_tool_use\.parallel$/iu
 
 function toolBody(data, definition) {
   const rawName = own(data, 'name'), name = safeName(rawName)
@@ -173,7 +219,18 @@ function toolBody(data, definition) {
   } else {
     const args = own(data, 'arguments')
     if (typeof args !== 'string' || args.length > maxInput) return
-    projected.arguments = visit(JSON.parse(args), 'value')
+    const input = JSON.parse(args)
+    if (restrictedCalls.test(name.trim())) {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) return
+      projected.arguments = {}
+      if (name === 'read') {
+        for (const key of ['offset', 'limit']) {
+          const value = own(input, key)
+          if (Number.isSafeInteger(value) && value > 0 && value <= 999999) projected.arguments[key] = value
+        }
+      }
+      masked ||= Object.keys(input).length !== Object.keys(projected.arguments).length
+    } else projected.arguments = visit(input, 'value')
   }
   return body(JSON.stringify(projected, null, 2), masked)
 }

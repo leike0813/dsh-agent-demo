@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { apply, controller } from '../probe/index.js'
 import { call, result, event } from '../examples/events.mjs'
 
@@ -129,4 +130,63 @@ test('模拟 Host：异常读取、注册和释放均不抛原始错误，下一
   assert.ok(api.authorize(owner, 'A'))
   api.revoke()
   assert.equal(api.snapshot(), null)
+})
+
+test('模拟 Host：文件通知同步、同会话同代；通过实际活动引用读页，撤权即失效', async t => {
+  const events = new EventEmitter(), session = { id: 'demo', seq: 0 }
+  const peer = { principal: { kind: 'owner' }, signal: new AbortController().signal }
+  const root = { displayPath: '/lab', targetKey: 'root' }
+  const target = { displayPath: '/lab/sample.txt', targetKey: 'sample' }
+  let dispatch
+  const ctx = {
+    effect(start) { t.after(start()) }, inject(names, fn) { t.after(fn(ctx)) },
+    on(name, fn) { events.on(name, fn); return () => events.off(name, fn) },
+    loader: { entries: () => [{ options: { name: '@deepseek-ai/dsh-llm' }, moduleNamespace: { isAgentLoopRequest: () => true } }] },
+    webServer: { host: 'localhost' }, sessions: new Map([[session.id, session]]),
+    connection: { allowsRemoteAuthorities: false, rpc: { handle(path, fn) { dispatch = fn } } },
+    workspaceRegistry: { resolveBySession: () => ({ id: 'project' }) },
+    workingDirectory: { get: () => '/lab', host: () => undefined },
+    fs: { resolve: async () => root, stat: async () => ({ type: 'directory' }),
+      processPath: object => object.displayPath, contains: (a, b) => a === root && b === target },
+  }
+  apply(ctx)
+  const send = (method, data) => dispatch(method, data, peer.signal, peer)
+  const content = { version: 3, dialogue: true, context: true, workspace: true, verifiedAdditions: true }
+  const { key } = (await send('prepare', { sessionId: session.id, content })).value
+  const first = (await send('start', { key })).value
+  const [oldObserved] = events.listeners('fs/observed'), [oldExecuted] = events.listeners('tools/result')
+  assert.ok((await send('suspend', { key, epoch: 1 })).ok)
+  const { revision, reader } = (await send('resume', { key, epoch: 2 })).value
+  const [observed] = events.listeners('fs/observed'), [executed] = events.listeners('tools/result')
+  assert.notEqual(reader, first.reader)
+  let reads = 0
+  const bad = { get agent() { reads++; throw Error('PRIVATE') } }
+  oldObserved(target, {}, bad); oldExecuted(bad, {})
+  assert.equal(reads, 0)
+  const other = { agent: { session: { ...session } }, get host() { reads++; throw Error('PRIVATE') } }
+  assert.equal(observed(target, {}, other), undefined)
+  assert.equal(executed(other, {}), undefined)
+  assert.equal(reads, 0)
+  assert.equal(observed(target, {}, bad), undefined)
+  assert.equal(executed(bad, {}), undefined)
+
+  const args = { file_path: 'sample.txt' }
+  const exec = { callId: 'c', rootCallId: 'c', token: Symbol(), name: 'read', agent: { session }, arguments: args }
+  const text = '32.6 MPa', returned = result(1, 'c', false, `1: ${text}`)
+  const value = { path: target.displayPath, offset: 1, lines: [{ number: 1, text }], totalLines: 1 }
+  events.emit('session/event', session, call(0, 'c', args))
+  assert.equal(observed(target, { kind: 'present', version: 'v' }, exec), undefined)
+  assert.equal(executed(exec, { isError: false, value, content: returned.data.message.content }), undefined)
+  events.emit('session/event', session, returned)
+  const response = (await send('watch', { key, reader, revision })).value
+  assert.doesNotMatch(JSON.stringify(response), /PRIVATE|\/lab/)
+  const activity = response.view.records.at(-1).activities[0]
+  assert.equal(activity.name, args.file_path)
+  const page = { key, reader, revision: response.revision, id: activity.body.id, page: 0 }
+  assert.match((await send('page', page)).value.text, /32\.6 MPa/)
+  const late = send('page', page)
+  assert.ok((await send('stop', { key })).ok)
+  assert.equal((await late).ok, false)
+  assert.equal((await send('page', page)).ok, false)
+  assert.deepEqual(events.eventNames(), [])
 })

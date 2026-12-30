@@ -1,4 +1,4 @@
-// Windows Desktop: real isolated Store, controlled events, no port or model by default.
+// Windows Desktop: isolated Store, in-memory adapters and local files. No port or remote model by default.
 // Only --live forwards a credential.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -13,20 +13,23 @@ import { pathToFileURL } from 'node:url'
 import manifest from '../probe/package.json' with { type: 'json' }
 import { tap } from '../probe/context.mjs'
 import { credential, plugins, runTrial, schedule } from './trial.mjs'
+import { sample, output, alternate, workspacePlugins, verifyWorkspace } from './verify-workspace.mjs'
 
 const profile = 'teaching-check'
 const entry = 'include:teaching-probe'
 const target = 'teaching-a', other = 'teaching-b'
 const [mode, material, variant = 'on'] = process.argv.slice(2)
 const live = mode === '--live', trial = live || mode === '--preflight'
+const single = mode === '--legacy-only' || mode === '--workspace-only'
 if (trial) {
   assert.ok(['control', 'A', 'B'].includes(material) && process.argv.length <= 5)
   assert.ok(['on', 'off', 'reload', 'fault'].includes(variant))
   if (live) assert.ok(process.env[credential]?.trim(), '缺少指定端点的环境变量')
 }
 
-function launch(loop = false) {
-  const exe = resolve((trial ? undefined : mode) ?? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'))
+function launch(suite) {
+  const workspace = suite === '--workspace-only', loop = suite === '--loop'
+  const exe = resolve((trial ? undefined : single ? material : mode) ?? join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'))
   assert.ok(existsSync(exe), '需要本机 DSH Desktop 可执行文件')
   assert.equal(manifest.name, '@local/teaching-probe')
   assert.ok(manifest.files.every(f => /^[\w.-]+$/.test(f) && f !== '..' && f !== '.'))
@@ -35,20 +38,26 @@ function launch(loop = false) {
   const modules = join(dir, 'node_modules'), scope = join(modules, '@local'), pkg = join(modules, manifest.name)
   const files = ['package.json', ...manifest.files.flatMap(f => f === 'locale' ? ['locale/zh.json', 'locale/en.json'] : [f])]
   const overlay = join(root, 'sessions.yml')
-  const work = join(root, 'work')
+  const work = join(root, 'work'), next = join(root, alternate)
   try {
     mkdirSync(work)
+    if (workspace) {
+      mkdirSync(next)
+      writeFileSync(join(work, sample), '未选首行\n试验路径 C:\\Demo\\PRIVATE.csv，强度 32.6 MPa\n未选末行', { flag: 'wx' })
+      writeFileSync(join(next, sample), '另一组\n强度 45.8 MPa', { flag: 'wx' })
+    }
     if (trial && material === 'A') copyFileSync(new URL('./s1/' + schedule, import.meta.url), join(work, schedule), constants.COPYFILE_EXCL)
     mkdirSync(join(pkg, 'locale'), { recursive: true })
     for (const f of files) copyFileSync(new URL('../probe/' + f, import.meta.url), join(pkg, f), constants.COPYFILE_EXCL)
     writeFileSync(overlay, JSON.stringify([{ insert: [
-      ...trial || loop ? [] : [{ id: 'jsonl', name: '@deepseek-ai/dsh-session-persistence-jsonl',
+      ...trial || loop || workspace ? [] : [{ id: 'jsonl', name: '@deepseek-ai/dsh-session-persistence-jsonl',
         config: { root: join(root, 'logs'), compression: 'none' } }],
       { id: 'data', name: '@deepseek-ai/dsh-session-data-persisted' },
       { id: 'session', name: '@deepseek-ai/dsh-session-store' },
-      ...trial ? plugins(material) : loop ? plugins('control').filter(row => row.id !== 'llm-pi-ai') : [],
+      ...trial ? plugins(material) : loop || workspace ? plugins('control').filter(row => row.id !== 'llm-pi-ai') : [],
+      ...workspace ? workspacePlugins : [],
     ] }]), { flag: 'wx' })
-    const child = spawnSync(exe, [import.meta.filename, ...trial ? [mode, material, variant] : loop ? ['--loop'] : []], {
+    const child = spawnSync(exe, [import.meta.filename, ...trial ? [mode, material, variant] : suite ? [suite] : []], {
       cwd: work, encoding: 'utf8', timeout: live ? 90000 : 30000,
       env: { SystemRoot: process.env.SystemRoot, ELECTRON_RUN_AS_NODE: '1',
         ...live ? { [credential]: process.env[credential] } : {},
@@ -61,16 +70,23 @@ function launch(loop = false) {
     if (child.status !== 0 || !child.stdout.includes('HOST_OK')) {
       const installed = child.stdout.match(/^DSH_VERSION ([\w.+-]+)\r?$/m)?.[1]
       if (installed) throw Error(`Desktop 版本不匹配：已安装 ${installed}，插件要求 ${manifest.engines.dsh}`)
-      const location = child.stderr.match(/(?:verify-host|verify-rpc|trial)\.mjs:\d+:\d+/g)?.join(' ')
+      const location = child.stderr.match(/(?:verify-host|verify-rpc|verify-workspace|trial)\.mjs:\d+:\d+/g)?.join(' ')
       const diagnosis = child.stdout.match(/^CHECK (first|second|retry) (\d+) (\d+) (\d+) (\d+)$/m)
       if (diagnosis) console.log('隔离断言：阶段、请求数、片段数、缺口类别码、停止标记', ...diagnosis.slice(1))
       throw Error(`隔离 Host 未通过：${location ?? '请检查 Desktop 安装和版本'}`)
     }
     if (trial) assert.ok(report)
+    else if (workspace) console.log('隔离工作区通过：原生读取成败、新建、编辑、换根撤权、旧许可及观察开关对照。项目归属和模型为替身，未测试原生审批界面。')
     else if (loop) console.log('隔离 Agent 循环通过：本地适配器、双会话、同文续问、重新授权后局部新增、辅助请求、重试、异常、取消及观察开关对照。')
     else console.log('DSH', manifest.engines.dsh, '隔离 Host 通过（真实会话、合成事件、进程内传输替身）：注册 RPC、等待、隔离、请求与返回、撤权和重载。')
   } finally {
     // Only named artifacts under our fresh directory. Unexpected files prevent removal.
+    if (workspace) {
+      for (const file of [join(work, sample), join(work, output), join(next, sample)]) {
+        if (existsSync(file)) unlinkSync(file)
+      }
+      if (existsSync(next)) rmdirSync(next)
+    }
     const logs = join(root, 'logs'), project = join(logs, '_no-cwd')
     for (const id of [target, other]) {
       const folder = join(project, id), file = join(folder, 'session.v4.jsonl')
@@ -140,11 +156,10 @@ async function check(ctx, load) {
 
 // No provider plugin, credentials or session persistence in this process. Only
 // the adapter sees the controlled text; the witness compares object identities.
-async function checkLoop(ctx, load) {
+async function checkLoop(ctx, load, workspace = false) {
   const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await load('dsh-llm')
   const { installConnection } = await load('dsh-client-connection/client')
   const { transport, verifyModelContext } = await import('./verify-rpc.mjs')
-  const send = await transport(ctx, installConnection)
   // Exercise the same non-DOM validation, timeline and selection used by the board.
   const { validate, timeline, focus } = runInNewContext(
     await readFile(new URL('../probe/client.js', import.meta.url), 'utf8'), { TextEncoder })
@@ -154,6 +169,8 @@ async function checkLoop(ctx, load) {
   assert.equal(modules.length, 1)
   assert.ok(modules[0].moduleNamespace.isAgentLoopRequest === isAgentLoopRequest)
   assert.equal(ctx.get('sessionPersistence'), undefined)
+  if (workspace) return verifyWorkspace(ctx, { installConnection, LlmAdapter, createUserMessage, validate })
+  const send = await transport(ctx, installConnection)
   const agentOptions = { provider: 'local-test', model: 'fixture' }
   const question = () => createUserMessage({ source: { kind: 'user-rpc' }, content: [{ type: 'text', text: '六加三等于几？' }] })
   async function run(setting) {
@@ -354,7 +371,7 @@ async function verify() {
   const { ctx, shutdown } = await runProfile({ profile, args: [], patchFiles: [join(root, 'sessions.yml')], environment })
   try {
     if (trial) await runTrial({ ctx, load, entry, live, material, variant })
-    else if (mode === '--loop') await checkLoop(ctx, load)
+    else if (mode === '--loop' || mode === '--workspace-only') await checkLoop(ctx, load, mode === '--workspace-only')
     else await check(ctx, load)
   } finally {
     await shutdown.shutdown(0)
@@ -365,7 +382,10 @@ async function verify() {
 if (import.meta.main) {
   if (process.versions.electron) await verify()
   else {
-    launch()
-    if (!trial) launch(true)
+    if (mode !== '--workspace-only') {
+      launch()
+      if (!trial) launch('--loop')
+    }
+    if (!trial && mode !== '--legacy-only') launch('--workspace-only')
   }
 }

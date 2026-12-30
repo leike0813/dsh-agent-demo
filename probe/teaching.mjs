@@ -32,13 +32,38 @@ function compression(item, row) {
   return true
 }
 
-function resultKind(item, row, action, request) {
+const operations = new Set(['read', 'write', 'create', 'edit', 'delete', 'move', 'search', 'list', 'hit', 'patch'])
+const outcomes = new Set(['ok', 'missing', 'denied', 'cancelled', 'failed', 'unknown', 'skipped'])
+
+function projectActivities(items, request) {
+  if (!bounded(items, budget.perEvent) || !items.length) return
+  const result = []
+  for (const { id, name, op, state, offset, limit, replaces, partial, body } of items) {
+    if (!index(id) || !id || !operations.has(op) || (request ? !outcomes.has(state) : state !== 'pending')) return
+    const item = { id, op, state }
+    if (name && safe.workspaceName(name) === name) item.name = name
+    if (index(offset) && offset) item.offset = offset
+    if (index(limit) && limit) item.limit = limit
+    if (partial === true) item.partial = true
+    if (replaces !== undefined) {
+      if (!request?.activities?.some(a => a.id === replaces)) return
+      item.replaces = replaces
+    }
+    if (item.name && state === 'ok' && body) item.body = reference(body)
+    result.push(item)
+  }
+  return result
+}
+
+function resultKind(item, row, action, request, workspace) {
   if (!request || request.turn !== row.turn || request.step !== row.step || request.seq >= row.seq ||
       action.request !== request.seq || action.result !== row.seq) return 'unattributed'
   request.result = row.seq
-  if (row.outcome !== action.status || !['成功', '失败'].includes(row.outcome)) return 'unknown'
+  const unknown = workspace && row.outcome === '未确认'
+  if (row.outcome !== action.status || !unknown && !['成功', '失败'].includes(row.outcome)) return 'unknown'
   item.call = request.call
   item.requestSeq = request.seq
+  if (unknown) return 'tool_result_unknown'
   // Only the matched request can authorize schedule-specific details.
   if (request.schedule) {
     item.schedule = true
@@ -58,7 +83,8 @@ function resultKind(item, row, action, request) {
 export function teaching(snapshot, content) {
   if (!snapshot) return null
   if ((content?.version ?? undefined) !== snapshot.version) return null
-  const expanded = snapshot.version === 2
+  const workspace = snapshot.version === 3, expanded = workspace || snapshot.version === 2
+  if (workspace && (content.workspace !== true || content.verifiedAdditions !== true || !(content.materials instanceof Map) || content.materials.size)) return null
   if (expanded && (content.context !== true || content.dialogue !== true || typeof snapshot.windowed !== 'boolean')) return null
   const maxCalls = expanded ? limits.records : limits.calls
   const { source, records: rows, actions, changes, gaps, stopped } = snapshot
@@ -82,12 +108,12 @@ export function teaching(snapshot, content) {
       number++
       if (action.status === '无法归属') return 'unattributed'
       item.call = expanded ? call : number
-      if (row.schedule === true) item.schedule = true
+      if (!workspace && row.schedule === true) item.schedule = true
       requests.set(call, { seq, turn, step, call: item.call, schedule: item.schedule })
       return 'tool_request'
     }
     if (action.status === '无法归属') return 'unattributed'
-    return resultKind(item, row, action, requests.get(call))
+    return resultKind(item, row, action, requests.get(call), workspace)
   }
 
   // Use delivery order for admission: a late request must not turn a previously
@@ -153,24 +179,29 @@ export function teaching(snapshot, content) {
   const view = { source, records, gaps: [...issues], stopped, latestSeq,
     coverage: issues.size ? '有缺口' : '局部', requestInclusion: '未知' }
   if (!content) return view
-  Object.assign(view, { version: expanded ? 2 : 1, fragments: [], requests: [] })
+  Object.assign(view, { version: snapshot.version, fragments: [], requests: [] })
   if (expanded) view.windowed = snapshot.windowed
   if (issues.size || stopped) return view
   const positions = new Map(records.map(r => [r.seq, r]))
   const aliases = new Set([...content.materials.values()].map(item => item.alias))
-  for (const { seq, fragment, read, error, body, name, originals, before } of rows) {
+  let activityCount = 0
+  for (const { seq, fragment, read, error, body, name, originals, before, activities } of rows) {
     const item = positions.get(seq)
     if (!item) return null
-    if (read && item.kind === 'tool_request' && aliases.has(read.alias)) {
+    if (!workspace && read && item.kind === 'tool_request' && aliases.has(read.alias)) {
       item.read = { alias: read.alias }
       for (const k of ['offset', 'limit']) if (index(read[k])) item.read[k] = read[k]
     }
     const request = positions.get(item.requestSeq)
+    if (workspace && activities && (item.kind === 'tool_request' || request?.activities)) {
+      item.activities = projectActivities(activities, request)
+      if (!item.activities || (activityCount += item.activities.length) > budget.activities) return null
+    }
     if (request?.read && item.kind === 'tool_result_failure' && error === '文件未找到') item.error = error
     if (expanded) {
       if (item.kind === 'tool_request' && name) item.name = safe.safeName(name)
       if (body && !item.interrupted && (['tool_request', 'prompt_received', 'model_reply', 'compaction_replaced'].includes(item.kind) ||
-          request?.read && item.kind === 'tool_result_success')) item.body = reference(body)
+          item.kind === 'tool_result_success' && (request?.read || item.activities?.some(a => a.name && a.state === 'ok')))) item.body = reference(body)
       if (item.kind === 'compaction_replaced') {
         if (index(before) && snapshot.requests.findLast(r => r.after < seq)?.id === before) item.before = before
         if (!bounded(originals, budget.parts)) return null

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { context } from './context.mjs'
 import * as safe from './evidence.mjs'
-import { library } from './window.mjs'
+import { budget, library } from './window.mjs'
+import { workspace } from './workspace.mjs'
 
 // Only the approved line's fingerprint ships with the probe, never the answer.
 const approved = '370b6ef254cfae66f878e673e1e7720ffe52ea72c26e70d8a142e9dbff8350bf'
@@ -80,11 +81,13 @@ function selected(data, grants) {
 // Private scope: the caller owns the subscription and discards this scope on stop.
 export function observe(session, material, live = false, content) {
   if (!['A', 'B', 'control'].includes(material) || !session) return null
-  const expanded = content?.version === 2
+  const current = content?.version === 3, expanded = current || content?.version === 2
   if (expanded && (!content.context || !content.dialogue || !(content.materials instanceof Map) || material !== 'control')) return null
+  if (current && (content.workspace !== true || content.verifiedAdditions !== true || content.materials.size)) return null
   const store = expanded && library()
   const id = session.id, floor = session.seq
   if (!identity(id) || !index(floor)) return null
+  const files = current ? workspace(session, content.scope) : undefined
   const start = performance.now()
   const rows = [], seen = new Set(), gaps = new Set(), calls = new Map()
   const source = live ? '实测' : '模拟'
@@ -93,7 +96,7 @@ export function observe(session, material, live = false, content) {
     gaps.add(reason)
     stopped = true
   }
-  const boundary = content?.context ? context(session, gap, store) : undefined
+  const boundary = content?.context ? context(session, gap, store, current) : undefined
 
   function admit(row, body, source) {
     if (!body) return
@@ -109,13 +112,19 @@ export function observe(session, material, live = false, content) {
   }
 
   function slide() {
-    if (rows.length <= limits.records) return
+    let count = files ? rows.reduce((n, r) => n + (r.activities?.length ?? 0), 0) : 0
+    if (rows.length <= limits.records && count <= budget.activities) return
     windowed = true
     // Prefer whole turns, then whole steps. Very large parallel batches can
     // still straddle the window; a retained result must then lose its detail.
     let complete = rows.findIndex(row => row.type === 'turn/end')
     if (complete < 0) complete = rows.findIndex(row => row.type === 'step/end')
-    rows.splice(0, complete >= 0 && complete < limits.records / 2 ? complete + 1 : 1)
+    let drop = complete >= 0 && complete < limits.records / 2 ? complete + 1 : 1
+    for (let i = 0; count > budget.activities; i++) {
+      count -= rows[i].activities?.length ?? 0
+      drop = Math.max(drop, i + 1)
+    }
+    rows.splice(0, drop)
     const first = rows[0].seq
     for (const [key, call] of calls) {
       if (call.result?.seq < first || !call.result && (!call.request || call.request.seq < first && calls.size > limits.records)) calls.delete(key)
@@ -136,7 +145,8 @@ export function observe(session, material, live = false, content) {
       seen.add(seq)
       expected = expanded ? seq + 1 : floor + seen.size
       const type = event.type
-      if (expanded && type === 'turn/start' && (gaps.size || [...calls.values()].some(c => c.conflict || !c.request || !c.result))) {
+      if (type === 'turn/start') files?.reset()
+      if (expanded && type === 'turn/start' && (gaps.size || [...calls.values()].some(c => c.conflict || !c.request || !c.result && !c.ended))) {
         // Resume from a clean turn, never carry a disputed identity or baseline across the gap.
         windowed = true
         rows.length = 0
@@ -178,6 +188,15 @@ export function observe(session, material, live = false, content) {
       if (type === 'turn/start') publicPrompt = false
       if (type === 'turn/end') {
         publicPrompt = false
+        if (files) {
+          for (const call of calls.values()) {
+            if (call.request?.turn === turn && !call.result) {
+              call.ended = true
+              delete call.handle
+            }
+          }
+          files.reset()
+        }
         const reason = data.reason?.kind
         row.end = ['completed', 'aborted', 'blocked', 'error', 'interrupted', 'max-tokens'].includes(reason) ? reason : '未知'
       } else if (type !== 'turn/start') {
@@ -191,7 +210,7 @@ export function observe(session, material, live = false, content) {
             else row.fragment = excerptOf(() => dialogue(data.message, 'assistant', row))
           }
         }
-        if (type === 'tool/call' || type === 'tool/result') tool(row, data)
+        if (type === 'tool/call' || type === 'tool/result') tool(row, data, current && event.sourceEventSeqs)
       }
       rows.push(row)
     } catch { gaps.add('观测异常') }
@@ -206,7 +225,17 @@ export function observe(session, material, live = false, content) {
     }
   }
 
-  function tool(row, data) {
+  function attach(row, output) {
+    if (!output?.activities?.length) return
+    if (output.activities.length > budget.perEvent) throw Error()
+    row.activities = output.activities.map(({ body, ...activity }) => {
+      if (body && activity.state === 'ok' && activity.name) activity.body = store.save(body)
+      return activity
+    })
+    if (row.outcome === '成功' && row.activities.some(a => a.state === 'ok' && a.name)) admit(row, output.body)
+  }
+
+  function tool(row, data, sources) {
     const request = row.type === 'tool/call'
     const message = request ? undefined : data.message
     const key = request ? data.callId : message?.toolCallId
@@ -218,7 +247,7 @@ export function observe(session, material, live = false, content) {
     if (!calls.has(token)) calls.set(token, { alias: ++nextCall })
     const call = calls.get(token)
     row.call = call.alias
-    if (call[request ? 'request' : 'result'] || call.conflict) {
+    if (call[request ? 'request' : 'result'] || call.conflict || call.ended) {
       call.conflict = true
       if (call.result) {
         call.result.outcome = '未确认'
@@ -231,11 +260,15 @@ export function observe(session, material, live = false, content) {
     if (request) {
       if (call.result && row.seq >= call.result.seq) call.conflict = true
       row.schedule = material !== 'control' && target(data)
-      const choice = selected(data, content?.materials)
+      const choice = !files && selected(data, content?.materials)
       if (choice) { row.read = choice.read; call.grant = choice.grant }
       if (expanded) {
         row.name = safe.safeName(data.name)
         admit(row, excerptOf(() => safe.callBody(data)))
+        if (files && !call.conflict && !gaps.size) {
+          call.handle = files.request(data)
+          attach(row, call.handle)
+        }
       }
       call.request = row
       return
@@ -243,6 +276,12 @@ export function observe(session, material, live = false, content) {
     const failed = message.isError
     row.outcome = failed === true ? '失败' : failed === false && data.error === undefined ? '成功' : '未确认'
     if (call.request && call.request.seq >= row.seq) call.conflict = true
+    if (files && sources !== undefined && (!Array.isArray(sources) || sources.length !== 1 || sources[0] !== call.request?.seq)) call.conflict = true
+    if (call.handle && !call.conflict && !gaps.size && call.request.seq >= rows[0]?.seq) {
+      const handle = call.handle
+      delete call.handle
+      attach(row, files.finish(handle, data))
+    }
     if (call.request?.schedule && !call.conflict) {
       if (failed === true && data.error?.code === 'FS_NOT_FOUND') row.error = '文件未找到'
       if (row.outcome === '成功' && material === 'A') Object.assign(row, excerpt(message.content))
@@ -267,19 +306,24 @@ export function observe(session, material, live = false, content) {
       }
       if (conflict) missing.add('调用冲突')
       if (!request) missing.add('缺少请求')
-      if (request && !result && rows.some(r => r.turn === request.turn && r.type === 'turn/end')) {
+      if (!files && request && !result && rows.some(r => r.turn === request.turn && r.type === 'turn/end')) {
         missing.add('轮次结束但未见返回')
       }
       actions.push({ call: alias, request: request?.seq, result: result?.seq, executionStart: '未知',
         status: conflict || !request ? '无法归属' : result?.outcome ?? '已请求' })
     }
     const records = rows.map(row => {
-      if (!missing.size && !stopped && !orphaned.has(row.seq)) return row.originals ? { ...row, originals: row.originals.map(o => ({ ...o })) } : { ...row }
-      const { text, fragment, read, body, originals, name, ...rest } = row
+      if (!missing.size && !stopped && !orphaned.has(row.seq)) {
+        const copy = { ...row }
+        if (row.originals) copy.originals = row.originals.map(o => ({ ...o }))
+        if (row.activities) copy.activities = row.activities.map(a => ({ ...a }))
+        return copy
+      }
+      const { text, fragment, read, body, originals, activities, name, ...rest } = row
       return { ...rest, visibility: '隐藏' }
     })
     const issues = [...missing]
-    const detail = content ? { version: expanded ? 2 : 1, requests: !missing.size && !stopped && boundary ? boundary.snapshot(orphaned) : [] } : {}
+    const detail = content ? { version: expanded ? content.version : 1, requests: !missing.size && !stopped && boundary ? boundary.snapshot(orphaned) : [] } : {}
     if (expanded) {
       detail.windowed = windowed || boundary.windowed
       store.retain(records, detail.requests)
@@ -295,6 +339,13 @@ export function observe(session, material, live = false, content) {
     if (!expanded || stopped || gaps.size || published !== revision || !index(id) || !id) return
     return store.page(id, page)
   }
-  return { accept, snapshot, disconnect, boundary, gap, page, get stopped() { return stopped },
+  // fs/observed is synchronous; an observer failure must not fail the user's tool.
+  function listener(method) {
+    return (...args) => {
+      if (!files || stopped || gaps.size) return
+      try { files[method](...args) } catch { gap(); revision++ }
+    }
+  }
+  return { accept, snapshot, disconnect, boundary, gap, page, observed: listener('observed'), executed: listener('executed'), get stopped() { return stopped },
     get revision() { return (expanded ? revision : rows.length + gaps.size) + Number(stopped) } }
 }

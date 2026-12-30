@@ -5,7 +5,9 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { launch } from './verify-web.mjs'
-import { model, sample } from './browser-profile.mjs'
+import { browserOptions, liveMode, model, sample, sampleFile } from './browser-profile.mjs'
+import { checkRows, draft, final, inputs, question, report } from './workspace-case.mjs'
+import { directory, localRoute, longFile, original, proposed } from './local-file-case.mjs'
 
 function chromiumDriver() {
   for (const base of [import.meta.url, join(process.env.APPDATA, 'npm/node_modules/@playwright/cli/package.json')]) {
@@ -51,16 +53,15 @@ async function open(page) {
   await dock(page).click()
   await setup(page).waitFor()
   assert.equal(await page.locator('.tp-class').count(), 1)
-  assert.equal(await setup(page).locator('input[type=checkbox]').count(), 0)
+  assert.equal(await setup(page).locator('input,textarea,select').count(), 0)
+  assert.match(await setup(page).innerText(), /工作区|工作空间/)
   assert.equal(await board(page).count(), 0)
 }
 
-async function authorize(page, materials = '') {
-  const form = setup(page)
-  if (materials) await form.locator('textarea').fill(materials)
-  await button(form, '启用本会话示教').click()
+async function authorize(page) {
+  await button(setup(page), '启用本会话示教').click()
   await page.locator('.tp-class').getByText(/已连接|等待会话激活/).first().waitFor()
-  assert.equal(await page.locator('.tp-history button').count(), 0)
+  assert.equal(await page.locator('.tp-history button,.tp-resource,.tp-resource-detail').count(), 0)
 }
 
 async function revoke(page) {
@@ -157,8 +158,8 @@ async function dimensions(page, expected = [], inspectSize) {
   }
 }
 
-async function send(page, text) {
-  await page.getByText(model, { exact: true }).first().waitFor()
+async function send(page, text, expected = model) {
+  await page.getByText(expected, { exact: true }).first().waitFor()
   await page.locator('[contenteditable=true][role=textbox]').fill(text)
   await button(page, '发送消息').click()
 }
@@ -178,7 +179,7 @@ async function questions(page, step) {
     step(`自动跟随 ${i + 1}：原生发送和完成`)
     await followRound(page, text, i)
     assert.equal(await history.locator('[data-mark=request]').count(), 0)
-    assert.equal(await page.locator('.tp-scene .tp-invoke,.tp-scene .tp-result,.tp-paper').count(), 0)
+    assert.equal(await page.locator('.tp-scene .tp-invoke,.tp-scene .tp-result,.tp-resource').count(), 0)
     assert.ok((await user.textContent()).includes(i === 0 ? `${n} 米` : i === 1 ? `${m} 个试件` : '上一题'))
     const excerpt = await answer.textContent()
     console.log('回答长度、含预期数值、公开回答条数', excerpt.length, excerpt.includes(String(value)), await history.getByText('公开回答').count())
@@ -347,50 +348,320 @@ async function resumedQuestions(page, step) {
   console.log('通过：重新授权首个请求无标记，下一请求仅核实两条新增，已清屏')
 }
 
+const missingFile = 'missing-beam.txt'
+async function resource(page, file, state) {
+  const space = board(page).locator('.tp-node[data-role=space]')
+  const item = space.locator(`.tp-resource[data-op=read][data-state=${state}][data-recent=true]`)
+  await item.waitFor()
+  assert.equal(await space.locator('.tp-resource').count(), 1)
+  assert.equal(await item.locator('.tp-resource-name').textContent(), file)
+  if (state !== 'ok') assert.ok(!(await space.innerText()).includes(sample))
+  return item
+}
+
+async function sampleBody(area) {
+  const quote = area.locator('.tp-body .tp-quote').filter({ hasText: sample })
+  await quote.waitFor()
+  assert.ok(!(await quote.textContent()).includes('虚构试验记录')) // line 1 was not requested
+  return quote
+}
+
+async function waitForRound(page, completed, timeout) {
+  const approval = page.getByRole('button', { name: /^(允许一次|批准一次|仅本次允许|仅本次批准)$/ })
+  await completed.or(approval).first().waitFor({ timeout })
+  if (await approval.isVisible()) {
+    console.log('需要人工审批，停止走查，不代为批准')
+    throw Error('须核对原生审批的范围')
+  }
+  await page.locator('.tp-board[data-fixed=false][data-backlog="0"]').waitFor()
+}
+
+async function linkReturn(page, returned, inspect) {
+  const panel = board(page)
+  await panel.press('l')
+  await panel.locator('.tp-request-card').click()
+  const part = panel.locator('.tp-evidence .tp-part[data-role=tool]').filter({ hasText: '工具返回' }).last()
+  await part.locator('summary').click()
+  // A linked error message need not expose its text. Never substitute a workspace label.
+  if (inspect) await inspect(part)
+  await part.getByRole('button', { name: /定位交接/ }).click()
+  assert.equal((await progress(page)).position, returned.position)
+  await panel.press('Escape')
+  await panel.press('l')
+  assert.equal((await progress(page)).fixed, false)
+}
+
 async function materials(page, step) {
-  const history = page.locator('.tp-history'), space = page.locator('.tp-node[data-role=space]')
-  for (const [i, file] of ['test-beam.txt', 'missing-beam.txt'].entries()) {
-    step(i ? '缺文件对照' : '读取登记材料')
+  const panel = board(page), history = panel.locator('.tp-history'), detail = panel.locator('.tp-resource-detail')
+  const requests = history.locator('[data-mark=request]'), result = panel.locator('.tp-result')
+  for (const [i, file] of [sampleFile, missingFile].entries()) {
+    const state = i ? 'missing' : 'ok'
+    step(i ? '缺文件对照' : '读取未登记的工作区文件')
     await send(page, `仅调用一次 read 工具，file_path 使用相对文件名 ${file}，offset 为 2，limit 为 1。不要使用其他工具，不要重试。成功时用一句话概括读数，失败时只说文件未找到。`)
-    await history.locator('[data-mark=request]').nth(i).waitFor({ timeout: 45000 })
+    await requests.nth(i).waitFor({ timeout: 45000 })
     const completed = history.getByText('轮次结束', { exact: true }).nth(i)
-    const approval = page.getByRole('button', { name: /^(允许一次|批准一次|仅本次允许|仅本次批准)$/ })
-    await completed.or(approval).first().waitFor({ timeout: 50000 })
-    if (await approval.isVisible()) throw Error('须核对原生审批的范围')
-    step('核对工具返回、工作空间、后续请求与公开总结')
+    await waitForRound(page, completed, 50000)
+    step('核对本轮工作空间与公开总结')
     const ok = await history.locator('[data-mark=ok]').count(), failed = await history.locator('[data-mark=fail]').count()
     console.log('成功、失败、组装请求数', ok, failed, await history.locator('[data-mark=stack]').count())
-    const alias = i ? '缺失记录' : '实验记录'
-    const outcome = i ? '文件未找到' : sample
+    assert.equal(await requests.count(), i + 1)
     assert.equal(ok, 1)
     assert.equal(failed, i)
-    assert.ok((await space.innerText()).includes(alias))
-    const result = board(page).locator('.tp-result')
-    assert.ok((await result.innerText()).includes(outcome))
-    if (i) assert.ok(!(await space.innerText()).includes(sample))
+    const current = await resource(page, file, state)
     assert.ok((await page.locator('[data-role=model] .tp-peek').textContent()).trim())
     const baseline = await geometry(page)
     await capture(page, i ? 'missing-answer' : 'reading-answer')
-    await history.locator('[data-mark=request]').nth(i).click()
+    await current.click()
+    await detail.filter({ hasText: file }).waitFor()
+    assert.equal((await progress(page)).fixed, false)
+    if (i) {
+      assert.match(await detail.innerText(), /文件未找到/)
+      assert.equal(await detail.locator('.tp-body').count(), 0)
+    } else await sampleBody(detail)
+    await panel.press('Escape')
+    step('回放读取请求，不提前显示结果或正文')
+    await requests.nth(i).filter({ hasText: '请求读取' }).click()
+    await panel.press('ArrowLeft')
+    assert.equal(await panel.locator('.tp-resource,.tp-result').count(), 0)
+    await panel.press('ArrowRight')
+    const pending = await resource(page, file, 'pending')
     assert.equal(await result.count(), 0)
-    assert.equal(await space.locator('.tp-paper').count(), 0)
     await stable(page, baseline)
     await capture(page, i ? 'missing-request' : 'reading-request')
-    await button(page, '下一条').click()
-    await result.waitFor()
+    await pending.press('Enter')
+    await detail.filter({ hasText: file }).waitFor()
+    assert.equal(await detail.locator('.tp-body').count(), 0)
+    assert.doesNotMatch(await detail.innerText(), /文件未找到|读取成功|读取失败/)
+    await panel.press('Escape')
+    await panel.press('ArrowRight')
+    await resource(page, file, state)
+    const returned = await progress(page)
+    assert.ok(returned.fixed)
+    assert.match(await result.innerText(), i ? /读取失败/ : /读取成功/)
     await stable(page, baseline)
     await capture(page, i ? 'missing-result' : 'reading-result')
     await result.click()
-    await page.locator('.tp-evidence').getByText(outcome, { exact: false }).first().waitFor()
+    const reader = panel.locator('.tp-evidence')
+    if (i) await reader.filter({ hasText: '文件未找到' }).waitFor()
+    else await sampleBody(reader)
     await capture(page, i ? 'missing-detail' : 'reading-detail')
-    await button(page, '返回实时').click()
-    await page.locator('.tp-request-card').click()
-    await page.locator('.tp-part').filter({ hasText: '工具返回' }).filter({ hasText: outcome }).first().waitFor()
-    await button(page, '收起模型上下文').click()
-    console.log('本次返回已在下一请求核实；未观察到人工审批等待')
+    step('从后续输入定位同一次工具返回')
+    await linkReturn(page, returned, i ? undefined : sampleBody)
+    console.log('后续输入已关联本次工具返回；未观察到人工审批等待')
   }
+  step('三档栏宽：当前失败、回看上轮读数、恢复实时')
+  await dimensions(page, [], async width => {
+    const baseline = await geometry(page)
+    const failure = await resource(page, missingFile, 'missing')
+    await failure.scrollIntoViewIfNeeded()
+    await capture(page, `missing-${width}`)
+    await history.locator('[data-mark=ok]').click()
+    const success = await resource(page, sampleFile, 'ok')
+    await stable(page, baseline)
+    await success.press('Enter')
+    const quote = await sampleBody(detail)
+    await quote.scrollIntoViewIfNeeded()
+    await readable(quote)
+    await capture(page, `reading-resource-${width}`)
+    await panel.press('Escape')
+    await panel.press('l')
+    await resource(page, missingFile, 'missing')
+    await stable(page, baseline)
+  })
+  await history.locator('[data-mark=ok]').click()
+  await (await resource(page, sampleFile, 'ok')).click()
+  await sampleBody(detail)
   await revoke(page)
-  assert.equal(await page.locator('.tp-fragment,.tp-evidence').count(), 0)
+  assert.equal(await page.locator('.tp-fragment,.tp-evidence,.tp-resource,.tp-resource-detail').count(), 0)
+}
+
+async function workspace(page, step) {
+  const panel = board(page), history = panel.locator('.tp-history'), detail = panel.locator('.tp-resource-detail')
+  const items = panel.locator('.tp-resources .tp-resource')
+  const named = path => items.filter({ has: page.getByText(path, { exact: true }) })
+  const requests = history.locator('[data-mark=request]'), results = history.locator('[data-mark=ok]')
+  async function frame(stage) {
+    checkRows(await items.evaluateAll(nodes => nodes.map(el => ({ id: el.dataset.resource,
+      op: el.dataset.op, state: el.dataset.state, recent: el.dataset.recent === 'true',
+      name: el.querySelector('.tp-resource-name').textContent }))), stage)
+  }
+  async function live() {
+    await panel.press('l')
+    await page.locator('.tp-board[data-fixed=false][data-backlog="0"]').waitFor()
+    await frame('read')
+  }
+  async function quote(text) {
+    const entry = detail.locator('details[open] .tp-body .tp-quote').filter({ hasText: text })
+    await entry.waitFor()
+    return entry
+  }
+  async function difference() {
+    const change = await quote(final)
+    const text = await change.textContent()
+    assert.ok(text.includes(draft) && text.indexOf(draft) < text.indexOf(final))
+  }
+  step('多文件统计：仅发送一次，等待原生轮次结束')
+  await send(page, question)
+  await waitForRound(page, history.getByText('轮次结束', { exact: true }), 140000)
+  assert.equal(await requests.count(), 6)
+  assert.equal(await results.count(), 6)
+  assert.ok((await panel.locator('[data-role=model] .tp-peek').textContent()).trim())
+  await frame('read')
+
+  step('核对搜索范围、匿名命中和首次读取请求')
+  await results.first().click()
+  await frame('search')
+  for (const hit of await panel.locator('.tp-resource[data-op=hit]').all()) {
+    await hit.click()
+    await detail.waitFor()
+    assert.equal(await detail.locator('.tp-body').count(), 0)
+    await panel.press('Escape')
+  }
+  await live()
+  await requests.nth(1).click()
+  await frame('pending')
+  await items.first().press('Enter')
+  await detail.waitFor()
+  assert.equal(await detail.locator('.tp-body').count(), 0)
+  await panel.press('Escape')
+  await live()
+
+  step('核对不同目录同名文件的行窗和报告历史')
+  for (const { path, line } of inputs) {
+    await named(path).click()
+    const content = await quote(line)
+    assert.equal((await content.textContent()).trim(), `2: ${line}`)
+    assert.equal((await progress(page)).fixed, false)
+    await panel.press('Escape')
+  }
+  await named(report).click()
+  await quote(final)
+  const entries = detail.locator('details > summary')
+  assert.equal(await entries.count(), 6)
+  const edit = entries.filter({ hasText: /修改.*成功/ })
+  await edit.click()
+  await difference()
+  await entries.filter({ hasText: /新建.*成功/ }).click()
+  assert.equal(await detail.locator('.tp-body').count(), 0)
+  assert.equal((await progress(page)).fixed, false)
+  await panel.press('Escape')
+
+  step('从最终模型输入定位报告读回，区分修改差异和实际返回')
+  await results.last().click()
+  await frame('read')
+  const returned = await progress(page)
+  assert.ok(returned.fixed)
+  await panel.locator('.tp-result').click()
+  async function readback(container) {
+    const body = container.locator('.tp-body .tp-quote').filter({ hasText: final })
+    await body.waitFor()
+    assert.ok(!(await body.textContent()).includes(draft))
+  }
+  await readback(panel.locator('.tp-evidence'))
+  await linkReturn(page, returned, readback)
+
+  step('三档栏宽：列表键盘滚动、新建、修改和读回')
+  await dimensions(page, [], async () => {
+    const baseline = await geometry(page)
+    await named(report).focus()
+    const length = await items.count()
+    for (let i = 1; i < length; i++) {
+      await page.keyboard.press('Tab')
+      assert.ok(await items.nth(i).evaluate(el => document.activeElement === el))
+    }
+    const pane = panel.locator('.tp-resources')
+    assert.ok(await pane.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+      (el.scrollHeight <= el.clientHeight + 1 || el.scrollTop > 0)))
+    for (const [index, stage] of [[3, 'create'], [4, 'edit']]) {
+      await results.nth(index).click()
+      await frame(stage)
+      await stable(page, baseline)
+      await named(report).press('Enter')
+      await detail.waitFor()
+      assert.equal(await entries.count(), stage === 'create' ? 2 : 4)
+      if (stage === 'create') {
+        assert.equal(await detail.locator('.tp-body').count(), 0)
+        assert.ok(!(await detail.innerText()).includes(final))
+      } else await difference()
+      await panel.press('Escape')
+      await live()
+    }
+    await stable(page, baseline)
+    await named(report).press('Enter')
+    const result = await quote(final)
+    assert.equal((await result.textContent()).trim(), `1: ${final}`)
+    await result.scrollIntoViewIfNeeded()
+    await readable(result)
+    await panel.press('Escape')
+  })
+  step('展开修改差异后撤权清屏')
+  await named(report).click()
+  await edit.click()
+  await difference()
+  await revoke(page)
+  assert.equal(await page.locator('.tp-fragment,.tp-evidence,.tp-resource,.tp-resource-detail').count(), 0)
+}
+
+async function localFailure(page, step) {
+  const panel = board(page), history = panel.locator('.tp-history'), detail = panel.locator('.tp-resource-detail')
+  const write = panel.locator('.tp-resource[data-op=write]')
+  const name = detail.locator('details[open] > .tp-parts > strong')
+  step('本地内存模型：目录检索、长路径读取、向目录写入失败')
+  await send(page, '本地测试：检查目录与写入失败。', localRoute.model)
+  await waitForRound(page, history.getByText('轮次结束', { exact: true }), 30000)
+  assert.equal(await history.locator('[data-mark=request]').count(), 3)
+  assert.equal(await history.locator('[data-mark=ok]').count(), 2)
+  assert.equal(await history.locator('[data-mark=fail]').count(), 1)
+  await panel.locator('.tp-resource[data-op=list][data-state=ok]').waitFor()
+  assert.equal(await panel.locator('.tp-resource[data-op=hit]').count(), 1)
+  async function checkName(text) {
+    await name.waitFor()
+    assert.equal(await name.textContent(), text)
+    await name.scrollIntoViewIfNeeded()
+    await readable(name)
+    assert.ok(await panel.locator('.tp-evidence').evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+  }
+  await dimensions(page, [], async width => {
+    step(`长路径与失败回放 ${width}`)
+    const baseline = await geometry(page)
+    await panel.locator('.tp-resource[data-op=read][data-state=ok]').press('Enter')
+    await checkName(longFile)
+    await detail.locator('.tp-quote').filter({ hasText: original }).waitFor()
+    await panel.press('Escape')
+    await history.locator('[data-mark=request]').last().click()
+    await stable(page, baseline)
+    assert.equal(await write.getAttribute('data-state'), 'pending')
+    const preview = panel.locator('[data-role=model] .tp-preview .tp-excerpt')
+    await preview.waitFor()
+    assert.ok(await preview.evaluate(el => {
+      const card = el.closest('button').getBoundingClientRect(), box = el.getBoundingClientRect()
+      return box.height > 0 && box.bottom <= card.bottom + 1 && box.top >= card.top - 1 &&
+        el.classList.contains('tp-after') === (el.scrollHeight > el.clientHeight + 1)
+    }))
+    await write.press('Enter')
+    await checkName(directory)
+    const size = () => name.evaluate(el => parseFloat(getComputedStyle(el).fontSize))
+    const before = await size()
+    await button(panel, '放大正文').click()
+    assert.ok(await size() > before)
+    await checkName(directory)
+    await panel.press('Escape')
+    await panel.press('l')
+    await panel.locator('.tp-resource[data-op=write][data-state=failed]').waitFor()
+    await stable(page, baseline)
+    await write.press('Enter')
+    await detail.waitFor()
+    assert.equal(await detail.locator('summary').count(), 2)
+    assert.equal(await detail.locator('.tp-body').count(), 0)
+    assert.ok(!(await panel.innerText()).includes(proposed))
+    assert.match(await name.textContent(), /^对象 #\d+$/)
+    await detail.locator('details:not([open]) summary').click()
+    await checkName(directory)
+    await panel.press('Escape')
+  })
+  await write.press('Enter')
+  await revoke(page)
+  assert.equal(await page.locator('.tp-resource,.tp-evidence,.tp-fragment').count(), 0)
 }
 
 async function run(entry, origin, signal) {
@@ -414,9 +685,11 @@ async function run(entry, origin, signal) {
     await page.getByText('预览版说明', { exact: true }).waitFor()
     await button(page, '继续').click()
     if (mode !== 'offline') {
-      step(mode === 'preflight' ? '预检模型配置与双材料授权，不发送消息' : '专用会话内容授权')
+      step(mode === 'preflight' ? '预检模型配置与工作区授权，不发送消息' : '专用会话与工作区授权')
       await open(page)
-      await authorize(page, mode === 'live' && !files ? '' : '实验记录：2\n缺失记录：2')
+      await authorize(page)
+      if (mode === 'local') return await localFailure(page, step)
+      if (mode === 'workspace') return await workspace(page, step)
       if (files) return await materials(page, step)
       if (resume) return await resumedQuestions(page, step)
       if (mode === 'live') return await questions(page, step)
@@ -481,13 +754,9 @@ async function run(entry, origin, signal) {
   }
 }
 
-const files = process.argv[2] === '--live-materials'
-const resume = process.argv[2] === '--live-resume'
-const mode = files || resume || process.argv[2] === '--live' ? 'live' : process.argv[2] === '--preflight' ? 'preflight' : 'offline'
-const visual = mode === 'live' && process.argv[3] === '--screenshots'
-assert.ok(process.argv.length === (visual ? 4 : mode === 'offline' ? 2 : 3) && !process.env.DEBUG && !process.env.PWDEBUG && !process.env.NODE_DEBUG,
-  '请关闭调试输出；用法：node examples/verify-browser.mjs [--preflight | (--live | --live-materials | --live-resume) [--screenshots]]')
-if (mode === 'live') assert.ok(process.env.OPENDESIGN_API_KEY?.trim(), '需要已获准的 OPENDESIGN_API_KEY 环境变量')
+const { files, resume, mode, visual } = browserOptions(process.argv.slice(2))
+assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.NODE_DEBUG, '请关闭调试输出')
+if (liveMode(mode)) assert.ok(process.env.OPENDESIGN_API_KEY?.trim(), '需要已获准的 OPENDESIGN_API_KEY 环境变量')
 const shots = visual && mkdtempSync(files ? 'visual-materials-' : 'visual-dialogue-')
 if (shots) console.log('本次示教区截图目录：', shots)
 await launch({ run, mode })

@@ -3,11 +3,100 @@ import assert from 'node:assert/strict'
 import { observe } from '../probe/observe.mjs'
 import { teaching } from '../probe/teaching.mjs'
 import { createHash } from 'node:crypto'
+import { resolve } from 'node:path'
 import { lines, text, event, call, result, end } from '../examples/events.mjs'
 
 const session = { id: 'PRIVATE-session', seq: 0 }
 const trap = () => { throw Error('PRIVATE') }
 const grant = { version: 2, context: true, dialogue: true, verifiedAdditions: true, materials: new Map() }
+
+function workspaceRun() {
+  const cwd = resolve('PRIVATE classroom'), file = '试验.txt', path = resolve(cwd, file)
+  const root = { targetKey: 'root', displayPath: cwd }, target = { targetKey: 'file', displayPath: path }
+  const fs = { processPath: t => t.displayPath, contains: (parent, child) => parent === root && child === target }
+  const content = { ...grant, version: 3, workspace: true, scope: { fs, root, cwd } }
+  const scope = observe(session, 'control', true, content)
+  const view = () => teaching(scope.snapshot(), content)
+  let seq = 0
+  function add(entry) { scope.accept(session, { ...entry, seq: seq++ }) }
+  function assemble(step, messages) {
+    const signal = new AbortController().signal
+    add(event(0, 'step/start', { step }))
+    scope.boundary.prepare({ agent: { session }, turn: 1, step, signal })
+    scope.boundary.capture({ sessionId: session.id, signal, messages }, () => true, () => session)
+    return view().requests.at(-1)
+  }
+  add(event(0, 'turn/start'))
+  assemble(1, [])
+  const args = { file_path: file, offset: 2, limit: 1 }
+  add(call(0, 'a', args))
+  const exec = { agent: { session }, name: 'read', token: Symbol(), callId: 'a', rootCallId: 'a', arguments: args }
+  const line = '强度 32.6 MPa，口令=PRIVATE', body = `<path>${path}</path>\n<type>file</type>\n<content>\n2: ${line}\n\n(End of file - total 2 lines)\n</content>`
+  const output = result(0, 'a', false, body)
+  output.sourceEventSeqs = [2]
+  scope.observed(target, { kind: 'present', version: '1' }, exec)
+  scope.executed(exec, { isError: false, value: { path, offset: 2, lines: [{ number: 2, text: line }], totalLines: 2 },
+    content: [{ type: 'text', text: body }] })
+  return { add, assemble, view, scope, output, content }
+}
+
+test('临时指定的区内文件：请求帧、行窗、实际返回与后续主请求各自取证，冲突后撤页', () => {
+  const { add, assemble, view, scope, output } = workspaceRun()
+  const pending = view().records.at(-1).activities[0]
+  assert.equal(pending.state, 'pending')
+  assert.equal(pending.body, undefined)
+  add(output)
+  const returned = view().records.at(-1), activity = returned.activities[0]
+  assert.equal(activity.name, '试验.txt')
+  assert.equal(activity.state, 'ok')
+  assert.equal(activity.offset, 2)
+  assert.equal(pending.state, 'pending')
+  assert.equal(view().fragments.length, 0)
+  const pages = [activity.body.id, returned.body.id]
+  for (const id of pages) {
+    assert.match(scope.page(id).text, /32\.6 MPa/)
+    assert.doesNotMatch(scope.page(id).text, /PRIVATE/)
+  }
+  const { message } = output.data
+  const copy = { ...message, get content() { assert.fail() } }
+  const next = assemble(2, [copy, message])
+  assert.equal(next.parts[0].body, undefined)
+  assert.equal(next.parts[1].body.id, returned.body.id)
+  assert.equal(assemble(3, []).parts.length, 0)
+  message.content[0].text = '2: 强度'
+  const clipped = assemble(4, [message])
+  assert.equal(clipped.parts[0].source, '未关联')
+  assert.equal(clipped.parts[0].body, undefined)
+  assert.doesNotMatch(JSON.stringify(view()), /PRIVATE/)
+  add(result(0, 'a'))
+  assert.ok(view().gaps.length)
+  assert.ok(view().records.every(r => !r.activities && !r.body))
+  assert.deepEqual(view().requests, [])
+  for (const id of pages) assert.equal(scope.page(id), undefined)
+})
+
+test('活动只随原调用留在窗口，错误来源不能关联，重复通知不重复入列', () => {
+  for (const mismatch of [true, false]) {
+    const { add, view, scope, output } = workspaceRun()
+    if (mismatch) output.sourceEventSeqs = [1]
+    add(output)
+    if (mismatch) {
+      assert.ok(view().gaps.length)
+      assert.ok(view().records.every(r => !r.activities))
+      continue
+    }
+    scope.accept(session, { ...output, seq: 3 })
+    const item = view().records.at(-1)
+    assert.deepEqual(view().gaps, [])
+    for (let i = 0; i < 127; i++) add(event(0, 'step/start', { step: i + 2 }))
+    const current = view()
+    assert.equal(current.windowed, true)
+    assert.equal(current.records[0].kind, 'unattributed')
+    assert.ok(current.records.every(r => !r.activities))
+    assert.equal(scope.page(item.activities[0].body.id), undefined)
+    assert.equal(scope.page(item.body.id), undefined)
+  }
+})
 
 test('单轮并行工具跨越回看窗口，滑出的配对不连线，也不撤回本次请求', () => {
   const scope = observe(session, 'control', true, grant)

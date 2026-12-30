@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { apply, controller } from '../probe/index.js'
 import { call, result, lines } from '../examples/events.mjs'
 
-function mount(t, materials) {
+function mount(t, materials, services) {
   const session = { id: 'private-id', seq: 5, header: { id: 'private-id', createdAt: 123, version: 4 } }
   const peer = () => {
     const lifetime = new AbortController()
@@ -14,6 +14,7 @@ function mount(t, materials) {
   const cold = { header: session.header, seq: 5, persistedEventCount: 5,
     get events() { throw Error('不应读取历史') } }
   const ctx = {
+    ...services,
     webServer: { host: '127.0.0.1' },
     connection: { allowsRemoteAuthorities: false, rpc: { handle(path, fn) { dispatch = fn } } },
     sessions: new Map([[session.id, session]]),
@@ -24,14 +25,14 @@ function mount(t, materials) {
     } },
     on(name, fn) {
       // Several dormant permissions can guard different Session identities.
-      if (!['session/created', 'session/disposed'].includes(name)) {
+      if (!['session/created', 'session/disposed', 'session/event', 'domain/changed', 'workspace/session-deleted'].includes(name)) {
         assert.equal(listeners.has(name), false)
         listeners.set(name, fn)
         return () => listeners.delete(name)
       }
       const callbacks = listeners.get(name)?.callbacks ?? new Set()
       callbacks.add(fn)
-      const invoke = session => { for (const cb of callbacks) cb(session) }
+      const invoke = (...args) => { for (const cb of callbacks) cb(...args) }
       listeners.set(name, Object.assign(invoke, { callbacks }))
       return () => { callbacks.delete(fn); if (!callbacks.size) listeners.delete(name) }
     },
@@ -57,14 +58,14 @@ function mount(t, materials) {
     ctx.sessions.set(s.id, s)
     listeners.get('session/created')?.(s)
   }
-  async function enable(target = session) {
+  async function enable(target = session, content = { version: 2, dialogue: true, context: true, materials: [], verifiedAdditions: true }) {
     ctx.loader = { entries: () => [{ options: { name: '@deepseek-ai/dsh-llm' }, moduleNamespace: { isAgentLoopRequest: () => true } }] }
-    const content = { version: 2, dialogue: true, context: true, materials: [], verifiedAdditions: true }
     const grant = await send('prepare', { sessionId: target.id, content })
     assert.ok(grant.ok)
     const started = await send('start', grant.value)
     assert.ok(started.ok)
-    const { reader, revision } = started.value
+    const { reader, revision, view } = started.value
+    if (view) assert.equal(view.version, content.version)
     assert.ok(reader)
     return { ...grant.value, reader, revision }
   }
@@ -75,6 +76,155 @@ function mount(t, materials) {
 const question = (seq, text = '测量结果为 35 米') => ({ seq, type: 'user/message', data: {
   role: 'user', source: { kind: 'user-rpc' }, content: [{ type: 'text', text }],
 } })
+
+const workspace = { version: 3, dialogue: true, context: true, verifiedAdditions: true, workspace: true }
+function local() {
+  const project = { id: 'one', defaultEnvironmentId: 'env' }
+  const location = { cwd: '/lab', host: undefined }
+  const fs = {
+    async resolve(path) { return { targetKey: 'root', displayPath: path } },
+    async stat() { return { type: 'directory' } },
+    processPath: target => target.displayPath,
+    contains: () => true,
+  }
+  const services = { fs, workingDirectory: { get: () => location.cwd, host: () => location.host },
+    workspaceRegistry: { resolveBySession: () => project } }
+  return { services, fs, location, project }
+}
+
+test('工作区许可不能与旧材料、页面指定路径或部分授权混用；无范围仍可问答，不随恢复扩权', async t => {
+  const { services, fs } = local()
+  fs.stat = async () => ({ type: 'file' })
+  const { session, send, enable, emit, listeners } = mount(t, [], services)
+  for (const change of [{ version: 2, materials: [] }, { materials: [] }, { cwd: '/lab' }, { workspace: 1 },
+    { context: false }, { dialogue: false }, { verifiedAdditions: undefined }]) {
+    assert.equal((await send('prepare', { sessionId: session.id, content: { ...workspace, ...change } })).ok, false)
+  }
+  const legacy = await enable()
+  assert.ok(!listeners.has('tools/result') && !listeners.has('fs/observed'))
+  await send('stop', { key: legacy.key })
+  const run = await enable(session, workspace)
+  fs.stat = async () => ({ type: 'directory' })
+  emit(question(5)); emit(call(6))
+  const state = (await send('watch', run)).value
+  assert.ok(state.view.records[0].body)
+  assert.equal(state.view.records[1].activities[0].name, undefined)
+  assert.doesNotMatch(JSON.stringify(state), /课程安排表|\/lab/)
+  await send('stop', { key: run.key })
+  const fresh = await enable(session, workspace)
+  emit(call(5))
+  assert.equal((await send('watch', fresh)).value.view.records[0].activities[0].name, '课程安排表.txt')
+})
+
+test('项目缺失、异地主机及错误冷会话不触及本地目录；无范围仍可读普通提问', async t => {
+  const { services, project, location, fs } = local()
+  let reads = 0
+  fs.resolve = async () => { reads++; throw Error() }
+  const { ctx, session, enable, announce, emit, send } = mount(t, [], services)
+  for (const reason of ['project', 'remote']) {
+    project.id = reason === 'project' ? undefined : 'project'
+    location.host = reason === 'remote' ? { id: 'remote', cwd: '/lab' } : undefined
+    const run = await enable(session, workspace)
+    emit({ seq: 5, type: 'workspace-root/change', data: { ...location } })
+    emit(question(6)); emit(call(7))
+    const { view } = (await send('watch', run)).value
+    assert.ok(view.records[0].body)
+    assert.equal(view.records[1].activities[0].name, undefined)
+    await send('stop', { key: run.key })
+  }
+  location.host = undefined
+  ctx.sessions.clear()
+  const run = await enable(session, workspace)
+  announce({ ...session, firstLiveSeq: 4 })
+  assert.equal((await send('watch', run)).ok, false)
+  assert.equal(reads, 0)
+})
+
+test('冷激活不等待根校验；只收首发以后的事实，默认根同值提交、隐藏与重开保持同范围', async t => {
+  const { services, fs } = local(), pending = Promise.withResolvers()
+  fs.stat = () => pending.promise
+  const { ctx, session, enable, announce, emit, send } = mount(t, [], services)
+  ctx.sessions.clear()
+  const run = await enable(session, workspace), { key, reader } = run
+  announce(Object.assign(session, { firstLiveSeq: 5 }))
+  emit(question(5)); emit({ seq: 6, type: 'workspace-root/change', data: { cwd: '/lab' } }); emit(call(7))
+  const { view } = (await send('watch', run)).value
+  assert.ok(view.records[0].body)
+  assert.equal(view.records.at(-1).activities[0].name, undefined)
+  assert.ok((await send('hide', { key, reader })).ok)
+  pending.resolve({ type: 'directory' }); await pending.promise
+  emit(call(8, 'new'))
+  const resumed = (await send('resume', { key, epoch: 1 })).value
+  assert.equal(resumed.view.records.at(-1).activities[0].name, '课程安排表.txt')
+  assert.equal(resumed.view.records.at(-2).activities[0].name, undefined)
+  assert.notEqual(resumed.reader, reader)
+})
+
+test('工作根、执行主机与项目失效使隐藏或休眠许可立即失效，切回也不复活', async t => {
+  const { services, project, location } = local()
+  const { session, enable, emit, send, listeners } = mount(t, [], services)
+  const changed = data => emit({ seq: 5, type: 'workspace-root/change', data })
+  for (const change of ['cwd', 'host', 'project', 'deleted']) {
+    const { key, reader } = await enable(session, workspace)
+    if (change === 'cwd') assert.ok((await send('hide', { key, reader })).ok)
+    else assert.ok((await send('suspend', { key, epoch: 1 })).ok)
+    if (change === 'project') {
+      const publish = sessionIds => listeners.get('domain/changed')?.({ domain: 'workspace', table: 'workspaces',
+        operation: 'put', key: project.id, value: { defaultEnvironmentId: project.defaultEnvironmentId, sessionIds } })
+      publish([session.id, 'other'])
+      assert.ok((await send('keep', { key })).ok)
+      publish(['other']); publish([session.id])
+    } else if (change === 'deleted') listeners.get('workspace/session-deleted')({ sessionIds: [session.id] })
+    else {
+      // A batch may already have folded back to the starting directory.
+      changed(change === 'cwd' ? { cwd: '/other' } : { cwd: location.cwd, host: { id: 'remote', cwd: '/lab' } })
+      changed(location)
+    }
+    assert.equal((await send('resume', { key, epoch: 2 })).ok, false)
+    assert.equal(listeners.size, 0)
+  }
+})
+
+test('异步根校验与分页分别复核项目、根目录和执行主机', async t => {
+  const { services, project, location, fs } = local(), pending = Promise.withResolvers()
+  fs.resolve = () => pending.promise
+  const { session, enable, emit, send } = mount(t, [], services)
+  const waiting = send('prepare', { sessionId: session.id, content: workspace })
+  project.id = 'other'
+  pending.resolve({ targetKey: 'old', displayPath: '/lab' })
+  assert.equal((await waiting).ok, false)
+  for (const change of ['project', 'cwd', 'host']) {
+    const run = await enable(session, workspace)
+    emit(question(5))
+    const { revision, view } = (await send('watch', run)).value
+    const page = { ...run, revision, id: view.records[0].body.id, page: 0 }
+    assert.ok((await send('page', page)).ok)
+    if (change === 'project') project.id = 'new'
+    else if (change === 'cwd') location.cwd = '/elsewhere'
+    else location.host = { id: 'remote', cwd: location.cwd }
+    assert.equal((await send('page', page)).ok, false)
+    assert.equal(controller().snapshot(), null)
+  }
+})
+
+test('根验证撤销或超时，迟到结果不能恢复权限或影响新授权', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { services, fs } = local(), pending = Promise.withResolvers()
+  fs.resolve = () => pending.promise
+  const { session, enable, emit, send } = mount(t, [], services)
+  const request = new AbortController()
+  const first = send('prepare', { sessionId: session.id, content: workspace }, undefined, request.signal)
+  request.abort()
+  assert.equal((await first).ok, false)
+  const preparing = enable(session, workspace)
+  t.mock.timers.tick(2000)
+  const run = await preparing
+  pending.resolve({ targetKey: 'late', displayPath: '/lab' }); await pending.promise
+  emit(question(5)); emit(call(6))
+  const { view } = (await send('watch', run)).value
+  assert.ok(view.records[0].body)
+  assert.equal(view.records[1].activities[0].name, undefined)
+})
 
 test('会话许可与可见读者分离：冷激活、隐藏、保活、重开和分页均核验代次', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

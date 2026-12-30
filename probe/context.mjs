@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import * as safe from './evidence.mjs'
 import { budget, compactions } from './window.mjs'
 
@@ -28,7 +29,22 @@ function compare(previous, parts) {
   return delta
 }
 
-export function context(session, gap, store) {
+// Only an admitted reply can supply a version. A replacement block is not
+// authorized even if the host recycled the message and its call id.
+function resultVersion(message, prior) {
+  const content = Object.getOwnPropertyDescriptor(message, 'content')?.value
+  if (!Array.isArray(content) || content.length !== 1) return
+  const block = Object.getOwnPropertyDescriptor(content, 0)?.value
+  if (prior && block !== prior.ref.deref()) return
+  const text = safe.publicText(block)
+  if (text === undefined || text.length > 256 * 1024) return
+  const key = !prior?.key && Object.isFrozen(block) ? null : createHash('sha256').update(text, 'utf16le').digest('hex')
+  if (prior) return key === prior.key && message.isError === false && message.toolCallId === prior.call &&
+    message.source?.kind === 'tool' && message.source.callId === prior.call
+  return { ref: new WeakRef(block), key, call: message.toolCallId }
+}
+
+export function context(session, gap, store, workspace = false) {
   const messages = new WeakMap(), seen = new WeakSet(), tools = new Map(), requests = [], results = []
   const history = new Map()
   const inspect = store ? compactions() : undefined
@@ -186,7 +202,13 @@ export function context(session, gap, store) {
   }
   function associate(seq, body) {
     const known = history.get(seq)
-    if (known) known.body = body
+    if (!known) return
+    if (workspace && known.role === 'tool') {
+      const message = known.ref.deref()
+      known.version = message && resultVersion(message)
+      if (!known.version) return
+    }
+    known.body = body
   }
   function bodyOf(part, message, known) {
     if (!store || part.source === '运行上下文') return
@@ -194,7 +216,7 @@ export function context(session, gap, store) {
     const body = part.role === 'tool' ? known?.body : store.save(safe.messageBody(message))
     if (body) {
       part.body = body
-      if (known) associate(known.seq, body)
+      if (known && part.role !== 'tool') associate(known.seq, body)
     }
   }
   function composition(options) {
@@ -214,7 +236,7 @@ export function context(session, gap, store) {
       if (message && typeof message === 'object') references.add(message)
       else trusted = false
       const known = messages.get(message)
-      if (!known || store && (known.seq < floor || known.role !== message.role ||
+      if (!known || store && (known.seq < floor || known.role !== message.role || known.version && !resultVersion(message, known.version) ||
           !known.compact && known.role === 'user' && message.source?.kind === 'compact-checkpoint')) {
         complete = false
         const role = message?.role
