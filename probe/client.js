@@ -839,6 +839,53 @@
       return item.state === 'pending' ? `请求${op}` : `${op} · ${outcomes[item.state]}`
     }
     // Only observed handoffs have a sender. A step boundary is not a model call.
+    function isToolCallOnly(text) {
+      if (typeof text !== 'string') return false
+      const trimmed = text.trim()
+      if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false
+      const calls = parseToolCalls(trimmed)
+      return calls.length > 0
+    }
+    function parseToolCalls(text) {
+      if (typeof text !== 'string') return []
+      const s = text.trim()
+      if (!s.startsWith('{')) return []
+      const out = []
+      let depth = 0, inStr = false, esc = false, start = -1
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i]
+        if (inStr) {
+          if (esc) esc = false
+          else if (ch === '\\') esc = true
+          else if (ch === '"') inStr = false
+          continue
+        }
+        if (ch === '"') { inStr = true; continue }
+        if (ch === '{') { if (depth === 0) start = i; depth++ }
+        else if (ch === '}') {
+          depth--
+          if (depth < 0) return []
+          if (depth === 0 && start >= 0) {
+            try {
+              const obj = JSON.parse(s.slice(start, i + 1))
+              if (typeof obj?.name !== 'string' || !obj.arguments || typeof obj.arguments !== 'object') return []
+              out.push(obj)
+            } catch { return [] }
+            start = -1
+          }
+        } else if (depth === 0 && !/\s/.test(ch)) return []
+      }
+      return depth === 0 ? out : []
+    }
+    function formatToolCallSummary(calls) {
+      return calls.map(c => {
+        const args = c.arguments ?? {}
+        const details = []
+        if (args.offset) details.push(`起始行 ${args.offset}`)
+        if (args.limit) details.push(`${args.limit} 行`)
+        return `调用 ${c.name}${details.length ? `（${details.join('，')}）` : ''}`
+      }).join(' · ')
+    }
     function action(row) {
       if (row?.kind.startsWith('tool_')) return toolAction(row)
       switch (row?.kind) {
@@ -847,7 +894,7 @@
         case 'assembled': return { title: `组装请求 ${row.request.id}`, mark: 'stack', from: 'app', to: 'model' }
         case 'step_started': case 'next_step': return { title: `步骤 ${row.step}`, mark: 'start' }
         case 'step_ended': return { title: `步骤 ${row.step} 结束`, mark: 'end' }
-        case 'model_reply': return { title: row.text ? '公开回答' : '模型消息', mark: row.interrupted ? 'gap' : 'model', from: 'model' }
+        case 'model_reply': return { title: isToolCallOnly(row.text) ? '模型决定调用' : row.text ? '公开回答' : '模型消息', mark: row.interrupted ? 'gap' : 'model', from: 'model' }
         case 'turn_ended': return { title: '轮次结束', mark: 'end' }
         case 'turn_canceled': return { title: '取消', mark: 'cancel' }
         case 'turn_stopped': return { title: '轮次中止', mark: 'gap' }
@@ -883,20 +930,30 @@
       return h('div', { ref, className: `tp-fade ${className}`, 'data-vertical': vertical }, children)
     }
     function payload(row, full = false, vertical = false) {
-      if (row.text) return h('div', { className: 'tp-fragment', role: 'group', 'aria-label': '获准摘录' },
-        full ? box('tp-quote', row.text, row.partial && h('span', { className: 'tp-cut', role: 'img', 'aria-label': '局部摘录' })) : h(Fade, { className: 'tp-excerpt', vertical }, h('span', null, row.text)))
+      if (row.text) {
+        const calls = !full && row.kind === 'model_reply' ? parseToolCalls(row.text) : []
+        const display = calls.length ? formatToolCallSummary(calls) : row.text
+        return h('div', { className: 'tp-fragment', role: 'group', 'aria-label': '获准摘录' },
+          full ? box('tp-quote', display, row.partial && h('span', { className: 'tp-cut', role: 'img', 'aria-label': '局部摘录' })) : h(Fade, { className: 'tp-excerpt', vertical }, h('span', null, display)))
+      }
       if (row.error) return bold(row.error)
       if (row.activities) {
         const first = row.activities[0]
         if (row.kind !== 'tool_request' && row.activities.length > 1) {
-          const counts = new Map()
-          for (const { state } of row.activities) counts.set(state, (counts.get(state) ?? 0) + 1)
-          const summary = Array.from(counts, ([state, count]) => `${outcomes[state]} ${count} 项`).join(' · ')
-          return h(Fade, { className: 'tp-excerpt', vertical }, h('span', null, summary))
+          const byOp = new Map(), failed = new Map()
+          for (const { op, state } of row.activities) {
+            if (state === 'ok') byOp.set(op, (byOp.get(op) ?? 0) + 1)
+            else failed.set(state, (failed.get(state) ?? 0) + 1)
+          }
+          const parts = [
+            ...Array.from(byOp, ([op, count]) => `${operations[op]} ${count} 项`),
+            ...Array.from(failed, ([state, count]) => `${outcomes[state]} ${count} 项`),
+          ]
+          return h(Fade, { className: 'tp-excerpt', vertical }, h('span', null, parts.join(' · ')))
         }
+        const suffix = row.kind !== 'tool_request' && first.state !== 'ok' ? ` · ${outcomes[first.state]}` : ''
         return h(Fade, { className: 'tp-excerpt', vertical }, h('span', null,
-          objectName(first), row.kind !== 'tool_request' && ` · ${outcomes[first.state]}`,
-          row.activities.length > 1 && ` 等 ${row.activities.length} 项`))
+          objectName(first), suffix, row.activities.length > 1 && ` 等 ${row.activities.length} 项`))
       }
       if (row.read && row.kind === 'tool_request') return box('tp-row tp-params', icon('file'), bold(row.read.alias),
         row.read.offset && h('span', null, `起始行 ${row.read.offset}`), row.read.limit && h('span', null, `最多 ${row.read.limit} 行`))
@@ -960,10 +1017,37 @@
               workspace || mark === 'ok' ? 'M-7 -5h14V5H-7z' : 'M-6 0a6 6 0 1 0 12 0 6 6 0 1 0-12 0' })))
       }))
     }
-    function summary(request, jump) {
+    function ContextOutline({ items, jump }) {
+      const ref = useRef(null)
+      const tail = items.at(-1)
+      useLayoutEffect(() => {
+        const el = ref.current
+        if (!el) return
+        const pinEnd = () => { el.scrollTop = el.scrollHeight }
+        pinEnd()
+        const observer = new ResizeObserver(pinEnd)
+        observer.observe(el)
+        if (el.firstElementChild) observer.observe(el.firstElementChild)
+        return () => observer.disconnect()
+      }, [items.length, tail?.i, tail?.change])
+      const recent = items.length > 10 ? [items[0], null, ...items.slice(-8)] : items
+      return h(Fade, { area: ref, className: 'tp-ctx-outline', vertical: true }, box('tp-ctx-list', recent.map((entry, idx) => {
+        if (!entry) return button(`… 展开中间 ${items.length - 9} 项`, () => jump(items[1].i), { key: `gap-${idx}`, className: 'tp-ctx-gap' })
+        const tag = entry.compact ? '摘要' : labels[entry.role]
+        const title = entry.compact ? '压缩摘要' : entry.source === '历史消息' ? `${labels[entry.role]}消息` : entry.source
+        return button(box('tp-ctx-row',
+          h('span', { className: 'tp-role-pill', 'data-kind': entry.role, 'data-source': entry.source }, tag),
+          entry.change && h('span', { className: 'tp-ctx-badge', 'data-change': entry.change }, entry.change === '新增' ? '+' : 'Δ'),
+          h('span', { className: 'tp-ctx-text' }, entry.snippet || `${title}${entry.count > 1 ? ` ×${entry.count}` : ''}`)),
+          () => jump(entry.i), { key: entry.i, className: 'tp-ctx-item', 'data-change': entry.change || undefined })
+      })))
+    }
+    function summary(request, jump, past) {
       const { parts, inputTokens, contextWindow } = request
       const changes = partChanges(request), groups = []
+      const bySeq = past ? new Map(past.map(item => [item.seq, item])) : null
       let definitions = 0, firstDefinition
+      const previewItems = []
       for (const [i, part] of parts.entries()) {
         const { source, role } = part
         if (role === 'definition') {
@@ -974,6 +1058,20 @@
         const change = changes.get(part.id), previous = groups.at(-1)
         if (previous?.source === source && previous.role === role && previous.change === change) previous.count++
         else groups.push({ source, role, change, i, count: 1 })
+        const item = bySeq?.get(part.seq)
+        const prev = previewItems.at(-1)
+        if (source === '运行上下文' && !change && prev?.source === '运行上下文' && !prev.change) prev.count++
+        else {
+          let snippet = ''
+          if (item?.text) {
+            const calls = item.kind === 'model_reply' ? parseToolCalls(item.text) : []
+            snippet = (calls.length ? formatToolCallSummary(calls) : item.text).replace(/\s+/g, ' ').trim()
+          } else if (item?.activities?.length) {
+            const first = item.activities[0]
+            snippet = `${objectName(first)}${item.activities.length > 1 ? ` 等 ${item.activities.length} 项` : ''}`
+          } else if (item?.error) snippet = item.error
+          previewItems.push({ i, role, source, change, count: 1, snippet, compact: part.compact })
+        }
       }
       // Preserve the start and most recent inputs in a bounded overview. Each
       // block jumps to the original position, including across the omitted span.
@@ -989,22 +1087,15 @@
           { key: i, className: 'tp-context-block', 'data-source': source, 'data-kind': role, 'data-change': change,
             'data-mid': mid || undefined, 'aria-label': `${change ?? ''}${source} · ${name} ×${count}` })
       })
-      const addedParts = []
-      parts.forEach((p, i) => {
-        if (p.role !== 'definition' && changes.get(p.id) === '新增') addedParts.push({ p, i })
-      })
       const measured = index(inputTokens) && contextWindow > 0
       const ratio = measured ? Math.min(100, Math.round(inputTokens / contextWindow * 1000) / 10) : 0
       return box('tp-composition', box('tp-blocks', blocks.length ? blocks : !definitions &&
         (request.coverage === '完整' ? '无消息或工具定义' : '组成未确认')),
-        addedParts.length > 0 && box('tp-added-strip',
-          addedParts.slice(-3).map(({ p, i }) => button(`+ ${p.source === '历史消息' ? labels[p.role] : short[p.source] ?? p.source}`,
-            () => jump(i), { key: i, className: 'tp-added-chip', 'data-kind': p.role, 'data-source': p.source })),
-          addedParts.length > 3 && h('span', { className: 'tp-added-more' }, `共 ${addedParts.length} 项`)),
         box('tp-meta', definitions > 0 && button(`工具定义 ${definitions}`, () => jump(firstDefinition), { className: 'tp-definitions' }),
           measured && box('tp-usage-wrap',
             h('span', { className: 'tp-meter', 'aria-hidden': true }, h('span', { style: { width: `${ratio}%` } })),
-            h('span', { className: 'tp-usage' }, `${inputTokens} / ${contextWindow} Token`))))
+            h('span', { className: 'tp-usage' }, `${inputTokens} / ${contextWindow} Token`))),
+        previewItems.length > 0 && h(ContextOutline, { items: previewItems, jump }))
     }
     function partialComparison(request) {
       if (!request.verified) return request.coverage === '局部' && '局部'
@@ -1014,7 +1105,47 @@
     const labels = { user: '用户', assistant: '模型', system: '系统', developer: '开发者', tool: '工具', definition: '定义', unknown: '未知' }
     // Only an expanded block has a reader. IDs are immutable within a grant;
     // a changed revision cancels pending reads and a missing ID unmounts it.
-    function Body({ body, readPage, definition }) {
+    function parseDiffText(text) {
+      if (typeof text !== 'string' || !text.startsWith('修改前\n')) return null
+      const rest = text.slice(4)
+      const split = rest.indexOf('\n\n修改后\n')
+      if (split >= 0) return { before: rest.slice(0, split), after: rest.slice(split + 6) }
+      if (rest.endsWith('\n\n已删除')) return { before: rest.slice(0, -5), after: null }
+      return null
+    }
+    function highlightDiffPair(before, after) {
+      if (after === null || before.includes('\n') || after.includes('\n') || before.length > 260 || after.length > 260) {
+        return { beforeNode: before, afterNode: after }
+      }
+      const tokenize = s => s.match(/\d+(?:\.\d+)?|[A-Za-z_]+|\s+|./gu) ?? []
+      const a = tokenize(before), b = tokenize(after), m = a.length, n = b.length
+      if (m * n > 25000) return { beforeNode: before, afterNode: after }
+      const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1))
+      for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+          dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
+        }
+      }
+      const beforeParts = [], afterParts = []
+      const push = (list, text, changed) => {
+        const last = list.at(-1)
+        if (last && last.changed === changed) last.text += text
+        else list.push({ text, changed })
+      }
+      let i = 0, j = 0
+      while (i < m && j < n) {
+        if (a[i] === b[j]) { push(beforeParts, a[i], false); push(afterParts, b[j], false); i++; j++ }
+        else if (dp[i + 1][j] >= dp[i][j + 1]) { push(beforeParts, a[i++], true) }
+        else { push(afterParts, b[j++], true) }
+      }
+      while (i < m) push(beforeParts, a[i++], true)
+      while (j < n) push(afterParts, b[j++], true)
+      return {
+        beforeNode: h('span', null, beforeParts.map((p, k) => p.changed ? h('del', { key: k, className: 'tp-diff-hl' }, p.text) : p.text)),
+        afterNode: h('span', null, afterParts.map((p, k) => p.changed ? h('ins', { key: k, className: 'tp-diff-hl' }, p.text) : p.text)),
+      }
+    }
+    function Body({ body, readPage, definition, diff = false, label }) {
       const [pages, setPages] = useState([]), [target, load] = useState(0)
       const [query, search] = useState(''), [raw, setRaw] = useState(false)
       const [failed, fail] = useState(false), [hit, choose] = useState(0)
@@ -1046,16 +1177,20 @@
       const region = useRef(null)
       useLayoutEffect(() => {
         const target = region.current.querySelector('mark'), pane = region.current.closest('.tp-evidence')
-        if (target && pane) pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - 64
+        const head = pane?.querySelector('.tp-reader-head')?.offsetHeight ?? 0
+        if (target && pane) pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - head - 24
       }, [query, hit, page])
       let schema
       if (definition && !more && !truncated && !query) {
         try { schema = JSON.parse(text) } catch { /* show the screened text verbatim */ }
       }
+      const parsedDiff = diff && !more && !query ? parseDiffText(text) : null
+      const diffView = parsedDiff && highlightDiffPair(parsedDiff.before, parsedDiff.after)
       const showSearch = finding || !!query || body.pages > 1 || text.length > 120
-      const hasBar = showSearch || schema || masked || truncated || body.quoted || text.length > 0
+      const hasBar = !!label || showSearch || schema || masked || truncated || body.quoted || text.length > 0
       return h('section', { ref: region, className: 'tp-body' },
         hasBar && box(showSearch ? 'tp-row tp-find' : 'tp-row tp-find tp-find-slim',
+          label && h('span', { className: 'tp-body-label' }, label),
           showSearch ? h('input', { type: 'search', placeholder: '查找本项', 'aria-label': '查找本项', maxLength: 128,
             value: query, autoFocus: finding && !query, onChange: e => { search(e.target.value); choose(0); if (e.target.value) load(body.pages - 1) } }) :
             button('查找', () => setFinding(true), { className: 'tp-find-toggle' }),
@@ -1067,14 +1202,19 @@
           body.quoted && h('span', { className: 'tp-tag' }, '含近期引用 · 局部可见')),
         schema && !raw ? box('tp-quote', typeof schema.description === 'string' && h('p', null, schema.description),
           schema.parameters !== undefined && h('div', null, bold('参数约束'), '\n', JSON.stringify(schema.parameters, null, 2))) :
+          parsedDiff ? box('tp-quote tp-diff',
+            box('tp-diff-block tp-diff-before', h('span', { className: 'tp-diff-label' }, '− 修改前'), box('tp-diff-text', diffView.beforeNode)),
+            parsedDiff.after === null ? box('tp-diff-block tp-diff-before', h('span', { className: 'tp-diff-label' }, '已删除')) :
+              box('tp-diff-block tp-diff-after', h('span', { className: 'tp-diff-label' }, '+ 修改后'), box('tp-diff-text', diffView.afterNode))) :
           box('tp-quote', text ? contents : page ? '空内容' : !failed && '读取中…'),
         failed ? '正文不可用' : more && button(`继续阅读 · ${page}/${body.pages}`, () => load(page), { disabled: page <= target }))
     }
-    function bodyView(body, readPage, definition = false) {
-      return h(Body, { key: body.id, body, readPage, definition })
+    function bodyView(body, readPage, definition = false, diff = false, label) {
+      return h(Body, { key: body.id, body, readPage, definition, diff, label })
     }
     function RequestDetail({ request, past, select, readPage, jump, compare, special }) {
       const { parts } = request, delta = compare && request.delta
+      const partialCompare = compare && !delta && !!request.verified
       const changes = special ?? (compare ? partChanges(request) : new Map())
       const bySeq = new Map(past.map(item => [item.seq, item]))
       const previous = bySeq.get(`R${delta?.from}`)?.request
@@ -1083,31 +1223,55 @@
       useLayoutEffect(() => {
         if (!chosen.current) return
         if (parts[active]?.role === 'definition' && tools.current) tools.current.open = true
-        if (delta && changes.get(parts[active]?.id) === '沿用' && keptRef.current) keptRef.current.open = true
+        const collapsed = delta ? changes.get(parts[active]?.id) === '沿用' : partialCompare && !changes.get(parts[active]?.id)
+        if (collapsed && keptRef.current) keptRef.current.open = true
         const pane = chosen.current.closest('.tp-evidence')
-        pane.scrollTop += chosen.current.getBoundingClientRect().top - pane.getBoundingClientRect().top - 16
+        const head = pane?.querySelector('.tp-reader-head')?.offsetHeight ?? 0
+        if (pane) pane.scrollTop += chosen.current.getBoundingClientRect().top - pane.getBoundingClientRect().top - head - 12
       }, [active])
-      function part(p, i) {
+      function part(p, i, extraCount = 1) {
         const item = bySeq.get(p.seq), change = changes.get(p.id) ?? '', open = i === active
         const definition = p.role === 'definition'
         const roleTag = p.compact ? '摘要' : definition ? '定义' : labels[p.role]
+        const toolCalls = !open && p.role === 'assistant' && item?.text ? parseToolCalls(item.text) : []
+        const title = p.compact ? '应用 · 压缩摘要' : definition ? (p.name ?? '名称不可见') :
+          toolCalls.length ? '模型工具调用' : p.source
         return h('div', { key: i, ref: open ? chosen : null, className: 'tp-part', 'data-role': p.role, 'data-source': p.source, 'data-change': change, 'data-focused': open && jump === i },
           h('details', { open }, h('summary', { onClick: e => { e.preventDefault(); setActive(open ? undefined : i) } },
             h('span', { className: 'tp-role-pill', 'data-kind': p.role, 'data-source': p.source }, roleTag),
             change && h('strong', { className: 'tp-change-pill' }, change),
-            h('span', { className: 'tp-part-title' }, p.compact ? '应用 · 压缩摘要' : definition ? (p.name ?? '名称不可见') : p.source)),
+            h('span', { className: 'tp-part-title' }, title, extraCount > 1 && h('span', { className: 'tp-env-count' }, `×${extraCount}`))),
           open && (p.body ? bodyView(p.body, readPage, definition) : item?.text ? payload(item, true) : '正文不可用')),
           item && button(`定位交接 [${p.seq}]`, () => select(p.seq), { className: 'tp-part-loc' }),
-          !open && item?.text && payload(item, true), item?.error && bold(item.error))
+          !open && (toolCalls.length ? box('tp-quote tp-call-preview', formatToolCallSummary(toolCalls)) :
+            item?.text && payload(item, true)), item?.error && bold(item.error))
       }
       const messages = [], kept = [], definitions = []
+      const appendGrouped = (target, list) => {
+        for (let idx = 0; idx < list.length; idx++) {
+          const { p, i } = list[idx]
+          if (p.source === '运行上下文' && !changes.get(p.id) && !p.body && i !== active) {
+            let count = 1
+            while (idx + 1 < list.length && list[idx + 1].p.source === '运行上下文' &&
+                !changes.get(list[idx + 1].p.id) && !list[idx + 1].p.body && list[idx + 1].i !== active) {
+              idx++; count++
+            }
+            target.push(part(p, i, count))
+          } else target.push(part(p, i))
+        }
+      }
+      const keptRaw = [], msgRaw = []
       parts.forEach((p, i) => {
         if (p.role === 'definition') definitions.push(part(p, i))
-        else if (delta && changes.get(p.id) === '沿用') kept.push(part(p, i))
-        else messages.push(part(p, i))
+        else if (delta && changes.get(p.id) === '沿用') keptRaw.push({ p, i })
+        else if (partialCompare && !changes.get(p.id)) keptRaw.push({ p, i })
+        else msgRaw.push({ p, i })
       })
+      appendGrouped(kept, keptRaw)
+      appendGrouped(messages, msgRaw)
+      const keptLabel = delta ? `沿用 · ${keptRaw.length} 项` : `较早输入（未标新增）· ${keptRaw.length} 项`
       return box('tp-parts', !parts.length && (request.coverage === '完整' ? '输入为空' : '组成未确认'),
-        kept.length > 0 && h('details', { ref: keptRef, className: 'tp-kept-group' }, h('summary', null, `沿用 · ${kept.length} 项`), kept),
+        kept.length > 0 && h('details', { ref: keptRef, className: 'tp-kept-group' }, h('summary', null, keptLabel), kept),
         messages,
         definitions.length > 0 && h('details', { ref: tools, className: 'tp-tools' }, h('summary', null, `工具定义 · ${definitions.length}`), definitions),
         previous?.parts.filter(p => changes.get(p.id) === '移除').map((p, i) => part(p, `old${i}`)),
@@ -1140,7 +1304,25 @@
           'data-recent': row.seq === last.row.seq, 'data-op': item.op, 'data-state': item.state })
       })))
     }
-    function Scene({ row, frame, current, tick, inspect, openResource, selected }) {
+    function CallStrip({ calls, inspect }) {
+      const strip = useRef(null)
+      const tail = calls.at(-1)
+      useLayoutEffect(() => {
+        const el = strip.current
+        if (!el) return
+        const pinEnd = () => { el.scrollLeft = el.scrollWidth }
+        pinEnd()
+        const observer = new ResizeObserver(pinEnd)
+        observer.observe(el)
+        if (el.firstElementChild) observer.observe(el.firstElementChild)
+        return () => observer.disconnect()
+      }, [calls.length, tail?.call, tail?.mark])
+      return h(Fade, { area: strip, className: 'tp-call-strip' }, box('tp-call-inner',
+        calls.length > 4 && h('span', { className: 'tp-call-more' }, `+${calls.length - 4}`),
+        calls.slice(-4).map(c => button(box('tp-row', icon(c.mark), h('span', null, `#${c.call} ${c.name}`)),
+          () => inspect(c.seq), { key: c.call, className: 'tp-call-chip', 'data-mark': c.mark }))))
+    }
+    function Scene({ row, frame, current, tick, inspect, openResource, selected, past }) {
       const { from, to = 'app', mark } = current
       const { prompt, answer, tool, assembled, latest } = frame
       const transfer = handoff(row)
@@ -1193,10 +1375,7 @@
           pending.size > 0 ? h('span', { className: 'tp-pending-badge' }, `${pending.size} 项待返回`) :
           calls.length > 0 ? h('span', { className: 'tp-dispatch-stat' }, `调用 ${calls.length} 次`) :
           request && h('span', { className: 'tp-dispatch-stat' }, `主请求 #${request.id}`)),
-        calls.length > 0 ? box('tp-call-strip',
-          calls.length > 4 && h('span', { className: 'tp-call-more' }, `+${calls.length - 4}`),
-          calls.slice(-4).map(c => button(box('tp-row', icon(c.mark), h('span', null, `#${c.call} ${c.name}`)),
-            () => inspect(c.seq), { key: c.call, className: 'tp-call-chip', 'data-mark': c.mark }))) :
+        calls.length > 0 ? h(CallStrip, { calls, inspect }) :
         box('tp-dispatch-body',
           from ? box('tp-direction', roles[from], ' → ', roles[to]) : h('span', { className: 'tp-dispatch-idle' }, current.title ?? current.label)))
       const context = box('tp-context', !request ? box('tp-row tp-context-idle', icon('stack'), bold('模型上下文')) :
@@ -1204,7 +1383,7 @@
           partialComparison(request), request.delta && box('tp-row tp-counts', bold(`新增 ${request.delta.added.length}`),
             h('span', null, `移除 ${request.delta.removed.length}`), request.delta.changed.length > 0 && h('span', null, `变化 ${request.delta.changed.length}`))),
         () => inspect(assembled.seq), { className: 'tp-request-card', 'aria-current': assembling }),
-        request && summary(request, i => inspect(assembled.seq, i)))
+        request && summary(request, i => inspect(assembled.seq, i), past))
       const status = tool && action(tool)
       const observed = tool && box('tp-operation',
         operation && button(box('tp-action', icon('request'), h('span', null, action(operation).title,
@@ -1257,7 +1436,8 @@
       const active = choice ?? key(resource.entry)
       useLayoutEffect(() => {
         const item = selected.current, pane = item?.closest('.tp-evidence')
-        if (pane && item.previousElementSibling) pane.scrollTop += item.getBoundingClientRect().top - pane.getBoundingClientRect().top - 12
+        const head = pane?.querySelector('.tp-reader-head')?.offsetHeight ?? 0
+        if (pane && item.previousElementSibling) pane.scrollTop += item.getBoundingClientRect().top - pane.getBoundingClientRect().top - head - 10
       }, [active])
       return box('tp-parts tp-resource-detail', windowed && '仅显示窗口内的记录',
         choice && !history.some(entry => key(entry) === choice) && '所选记录不可用',
@@ -1269,10 +1449,12 @@
             h('summary', { onClick: e => { e.preventDefault(); choose(open ? false : key(entry)) } },
               `#${row.call} · ${activityLabel(item, row)}`, item.partial && ' · 局部'),
             open && box('tp-parts', bold(objectName(item)),
-              box('tp-row', item.offset && `起始行 ${item.offset}`, item.limit && (asking ? `最多 ${item.limit} 行` : `${item.limit} 行`),
+              box('tp-row tp-meta-tags',
+                item.offset && h('span', { className: 'tp-range-tag' }, `起始行 ${item.offset}`),
+                item.limit && h('span', { className: 'tp-range-tag' }, asking ? `最多 ${item.limit} 行` : `共 ${item.limit} 行`),
                 button(asking ? '查看工具请求' : '查看工具返回', () => inspect(row.seq)),
                 button(`定位交接 [${row.seq}]`, () => select(row.seq))),
-              item.body ? box('tp-parts', change ? '变更片段' : '获准内容', bodyView(item.body, readPage)) :
+              item.body ? box('tp-parts', bodyView(item.body, readPage, false, change, change ? '变更片段' : '获准内容')) :
                 asking ? item.state === 'unknown' ? '未见返回' : '此时仅见请求' : change ? '无可核实的差异' : '正文不可用'))
         }))
     }
@@ -1295,6 +1477,7 @@
               button(box('tp-row', icon('close'), h('span', null, '收起')), onClose,
                 { className: 'tp-close-btn', 'aria-label': '关闭阅读区', title: '关闭阅读区 (Esc)' }))),
           (assembled || request || compact) && box('tp-row tp-reader-tabs',
+            resource && button('操作记录', () => {}, { 'aria-pressed': true }),
             assembled && button('本次输入', () => request ? choose('input') : inspect(assembled.seq),
               { 'aria-pressed': !!request && mode === 'input' }),
             request && button('与上次对比', () => choose('compare'), { disabled: !comparison, 'aria-pressed': compare }),
@@ -1429,7 +1612,7 @@
               { className: 'tp-toggle-btn', 'aria-label': toggleLabel, title: `${toggleLabel} (E)`, disabled: !row && !expanded, 'aria-expanded': expanded })),
           button(box('tp-row', icon('stop'), '撤销授权'), stop, { className: 'tp-stop' })),
         box('tp-main', h(Fade, { className: 'tp-scroll', area: viewport, vertical: true },
-          h(Scene, { row: past.at(-1), current, tick, frame, inspect, openResource, selected: reading?.resource && detail?.id })), expanded &&
+          h(Scene, { row: past.at(-1), current, tick, frame, inspect, openResource, selected: reading?.resource && detail?.id, past })), expanded &&
           (detail ? h(Reader, { key: reading.resource ? `file:${reading.seq}:${reading.index}:${reading.exact}` : `${detail.seq}:${reading.jump ?? ''}`,
             row: detail, assembled: frame.assembled, reading, past, select, readPage, inspect, openResource, windowed: view.windowed,
             gaps: !!gaps.length || stopped, large, enlarge, onClose: toggle }) :
@@ -1459,13 +1642,13 @@
 .tp-entry button:hover,.tp-entry button:focus-visible{border-color:var(--dsw-alias-brand-primary);background:color-mix(in srgb,currentColor 6%,transparent)}
 .tp-entry .tp-card{display:flex;align-items:center;gap:12px}`
     const style = `
-.tp-class{container:teaching / inline-size;height:100%;width:100%;min-height:0;overflow:auto;overscroll-behavior:contain;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);--accent:var(--dsw-alias-brand-primary);--line:var(--dsw-alias-border-l1);--tint:color-mix(in srgb,var(--accent) 9%,transparent);line-height:1.45;overflow-wrap:anywhere}
+.tp-class{container:teaching / size;height:100%;width:100%;min-height:0;overflow:auto;overscroll-behavior:contain;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);--accent:var(--dsw-alias-brand-primary);--line:var(--dsw-alias-border-l1);--tint:color-mix(in srgb,var(--accent) 9%,transparent);line-height:1.45;overflow-wrap:anywhere}
 .tp-class *{box-sizing:border-box;min-width:0}
 .tp-class :is(h2,h3,p){margin:0;line-height:1.35}.tp-class h2{font-size:1.3em}.tp-class h3{font-size:1.08em}
 .tp-class button{font:inherit;font-size:.9em;line-height:1.4;padding:.36em .62em;cursor:pointer;border:1px solid var(--line);border-radius:8px;color:inherit;background:var(--dsw-alias-bg-base);max-width:100%;transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease}
 .tp-class button:hover:not(:disabled),.tp-class button[aria-pressed=true],.tp-class button.tp-primary:not(:disabled){background:var(--tint);border-color:var(--accent)}
 .tp-class :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}.tp-class button:disabled{opacity:.48;cursor:default}
-.tp-class :is(.tp-setup,.tp-board){font-size:clamp(13.5px,1.05cqi + 7.5px,17.5px);--pad:clamp(6px,1.1cqi,14px)}
+.tp-class :is(.tp-setup,.tp-board){font-size:clamp(13.5px,min(1.08cqi + 7px,1.32cqb + 3px),26px);--pad:clamp(6px,1.1cqi,16px)}
 .tp-class .tp-setup{margin:auto;max-width:600px;padding:clamp(14px,2.4cqi,28px);display:grid;gap:1em}
 .tp-class .tp-setup-head{display:flex;align-items:center;justify-content:space-between;gap:.6em;flex-wrap:wrap}
 .tp-class .tp-setup-status{padding:.24em .65em;border-radius:999px;background:#fef3c7;color:#92400e;border:1px solid #f59e0b;font-size:.86em}
@@ -1516,16 +1699,16 @@
 .tp-class button.tp-toggle-btn[aria-expanded=true]{background:#1e293b;border-color:#1e293b;color:#fff}
 .tp-class .tp-head .tp-row{flex-wrap:nowrap}
 .tp-class .tp-fade{--direction:to right;--left:0px;--right:0px;mask-image:linear-gradient(var(--direction),transparent,#000 var(--left),#000 calc(100% - var(--right)),transparent);overscroll-behavior:contain}
-.tp-class .tp-before{--left:1.65em}.tp-class .tp-after{--right:1.9em}.tp-class .tp-fade[data-vertical=true]{--direction:to bottom}
+.tp-class .tp-before{--left:1.65em}.tp-class .tp-after{--right:2em}.tp-class .tp-fade[data-vertical=true]{--direction:to bottom}
 .tp-class .tp-main{flex:1;min-height:10em;display:flex;flex-direction:column;gap:.5em}
 .tp-class .tp-scroll{flex:1;overflow:auto;container:cutaway / inline-size;overflow-anchor:none}
-.tp-class .tp-scene{height:100%;min-height:31em;position:relative;display:grid;grid-template-columns:minmax(0,1fr) 2em minmax(0,1fr);grid-template-areas:'user . model' '. . .' 'app app app' '. . wall' 'tool . space';grid-template-rows:minmax(0,1fr) 2.1em minmax(0,1.42fr) 2.3em minmax(0,1fr);padding:.65em;background:radial-gradient(#cbd5e1 1px,transparent 1px) 0 0/20px 20px,#f8fafd}
+.tp-class .tp-scene{height:100%;min-height:31em;position:relative;display:grid;grid-template-columns:minmax(0,1fr) 2.2em minmax(0,1fr);grid-template-areas:'user . model' '. . .' 'app app app' '. . wall' 'tool . space';grid-template-rows:minmax(0,1.05fr) 1.9em minmax(0,1.28fr) 2.1em minmax(0,1.05fr);padding:.65em;background:radial-gradient(#cbd5e1 1px,transparent 1px) 0 0/20px 20px,#f8fafd}
 .tp-class .tp-node{--cap:#dce4ee;--fg:#0f172a;display:grid;grid-template-rows:2.15em minmax(0,1fr);align-items:center;border:1.5px solid #b8c6d8;min-height:0;overflow:hidden;text-align:center;transition:opacity .22s ease,border-color .18s ease,box-shadow .22s ease}
 .tp-class .tp-node[data-role=user]{grid-area:user}
 .tp-class .tp-node[data-role=app]{grid-area:app;--cap:#0f172a;--fg:#f8fafc;border-color:#475569;box-shadow:0 6px 18px #0f172a18}
 .tp-class .tp-node[data-role=model]{grid-area:model;--cap:#1e3a8a;--fg:#eff6ff;background:#f5f8ff;border-color:#b8c7e8}
 .tp-class .tp-node[data-role=tool]{grid-area:tool;--cap:#115e59;--fg:#f0fdfa;background:#fafdfd}
-.tp-class .tp-node[data-role=space]{grid-area:space;--cap:#334155;--fg:#f8fafc;background:#f8fafc}
+.tp-class .tp-node[data-role=space]{grid-area:space;container:space / inline-size;--cap:#334155;--fg:#f8fafc;background:#f8fafc}
 .tp-class .tp-params{justify-content:center}
 .tp-class .tp-cap{align-self:stretch;background:var(--cap);color:var(--fg);padding:0 .55em;gap:.35em;line-height:1.2;flex-wrap:nowrap;white-space:nowrap;font-size:.92em}
 .tp-class .tp-cap strong{flex:none;letter-spacing:.01em}
@@ -1553,7 +1736,8 @@
 .tp-class .tp-dispatch-idle{font-size:.82em;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tp-class .tp-pending-badge{font-size:.76em;font-weight:700;padding:.08em .42em;border-radius:999px;background:#fef3c7;color:#92400e;border:1px solid #f59e0b;white-space:nowrap}
 .tp-class .tp-dispatch-body{display:flex;align-items:center;justify-content:center;gap:.35em;flex-wrap:nowrap;overflow:hidden}
-.tp-class .tp-call-strip{display:flex;align-items:center;gap:.26em;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+.tp-class .tp-call-strip{overflow-x:auto;scrollbar-width:none}
+.tp-class .tp-call-inner{display:inline-flex;align-items:center;gap:.26em;flex-wrap:nowrap;width:max-content;min-width:100%}
 .tp-class .tp-call-more{font-size:.76em;font-weight:700;color:#64748b;flex:none}
 .tp-class button.tp-call-chip{flex:none;max-width:11em;padding:.12em .42em;font-size:.78em;font-weight:650;border-radius:5px;background:#fff;border-color:#cbd5e1;color:#334155}
 .tp-class button.tp-call-chip .tp-row{flex-wrap:nowrap;gap:.22em}
@@ -1566,12 +1750,14 @@
 .tp-class .tp-context-idle{justify-content:center;align-self:center;color:#475569}
 .tp-class .tp-counts{margin-inline-start:auto;font-size:.88em;column-gap:.6em}.tp-class .tp-counts strong{color:#047857}
 .tp-class .tp-params span{background:#e1ebff;color:#1e3a8a;border-radius:5px;padding:.12em .42em;white-space:normal;font-weight:600;font-size:.88em}
-.tp-class :is(button.tp-peek,button.tp-result){align-self:stretch;container-type:size;overflow:hidden;padding:.24em .42em;font-size:1em;font-weight:600}
+.tp-class :is(button.tp-peek,button.tp-result){position:relative;align-self:stretch;container-type:size;overflow:hidden;padding:.24em .42em;font-size:1em;font-weight:600;text-align:left}
 .tp-class button.tp-peek{border:1px solid transparent;border-radius:7px;margin:.2em;background:color-mix(in srgb,#0f172a 2%,transparent);font-size:1.02em}
 .tp-class button.tp-peek:hover:not(:disabled){background:#eff6ff;border-color:#93c5fd}
-.tp-class .tp-preview{display:grid;gap:.22em;align-content:center;width:100%}
-.tp-class .tp-preview>strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tp-class .tp-preview .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.46;max-height:calc(100cqh - .5em);text-wrap:pretty}
+.tp-class :is(button.tp-peek,button.tp-result):has(.tp-after)::after{content:'';position:absolute;left:0;right:0;bottom:0;height:1.15em;pointer-events:none;background:radial-gradient(circle 1.6px at calc(50% - 7px) 52%,color-mix(in srgb,currentColor 55%,transparent) 99%,transparent),radial-gradient(circle 1.6px at 50% 52%,color-mix(in srgb,currentColor 55%,transparent) 99%,transparent),radial-gradient(circle 1.6px at calc(50% + 7px) 52%,color-mix(in srgb,currentColor 55%,transparent) 99%,transparent),linear-gradient(to bottom,transparent,color-mix(in srgb,var(--ink-bg) 88%,#fff) 84%)}
+.tp-class .tp-preview{display:grid;gap:.24em;align-content:center;justify-items:start;text-align:left;width:100%}
+.tp-class .tp-preview>strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.tp-class .tp-result .tp-action{justify-content:start}
+.tp-class .tp-preview .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.45;max-height:calc(100cqh - .5em);text-wrap:pretty}
 .tp-class .tp-result .tp-preview .tp-excerpt[data-vertical=true],.tp-class .tp-preview>strong+.tp-excerpt[data-vertical=true]{max-height:calc(100cqh - 2.25em)}
 .tp-class .tp-excerpt[data-vertical=true] span,.tp-class .tp-quote{overflow-wrap:anywhere;max-width:100%}
 .tp-class .tp-node[data-role=model] .tp-excerpt{text-align:left;font-size:1.04em;color:#172554}
@@ -1579,9 +1765,10 @@
 .tp-class .tp-empty-space{display:grid;place-items:center;height:100%;color:#94a3b8;opacity:.55}
 .tp-class .tp-empty-space svg{width:2.1em;height:2.1em}
 .tp-class .tp-request-body,.tp-class .tp-parts{display:grid;gap:.35em;text-align:start;width:100%}
-.tp-class .tp-operation{padding:.32em;display:grid;gap:.26em;overflow:hidden;align-content:center}
-.tp-class .tp-operation:has(.tp-result){align-self:stretch;grid-template-rows:1.75em minmax(0,1fr);align-content:stretch}
+.tp-class .tp-operation{align-self:stretch;padding:.32em;display:grid;gap:.26em;overflow:hidden;align-content:start}
+.tp-class .tp-operation:has(.tp-result){grid-template-rows:1.75em minmax(0,1fr);align-content:stretch}
 .tp-class button.tp-invoke{padding:.12em .38em;background:#f1f5f9;border-color:#cbd5e1;font-size:.86em;border-radius:6px}
+.tp-class .tp-operation:not(:has(.tp-result)) button.tp-invoke{border-style:dashed;background:#f8fafc;color:#64748b}
 .tp-class .tp-invoke .tp-action{white-space:nowrap;justify-content:start}
 .tp-class .tp-invoke span{overflow:hidden;text-overflow:ellipsis}
 .tp-class button.tp-result{color:var(--ink);background:var(--ink-bg);border-color:color-mix(in srgb,var(--ink) 45%,var(--line));border-inline-start:4px solid var(--ink);border-radius:7px}
@@ -1606,8 +1793,8 @@
 .tp-class .tp-resource:is([data-state=missing],[data-state=failed],[data-state=denied]) .tp-action{color:#b91c1c}
 .tp-class .tp-resource[data-recent=true]{background:#f8fbff}.tp-class .tp-resource[data-recent=true] .tp-action{font-weight:700}
 .tp-class .tp-resource[data-recent=true] .tp-action::after{content:'';margin-inline-start:auto;border-block:.28em solid transparent;border-inline-start:.38em solid currentColor}
-.tp-class .tp-cut{display:inline-block;width:2.8em;height:.65em;margin-inline-start:.35em;background:repeating-linear-gradient(-55deg,currentColor 0 1px,transparent 1px 4px);mask-image:linear-gradient(to right,#000,transparent)}
-.tp-class .tp-composition{display:grid;align-content:center;gap:.32em}
+.tp-class .tp-cut{display:inline-block;width:1.4em;height:.5em;margin-inline-start:.35em;vertical-align:middle;background:radial-gradient(circle 1.5px at 22% 55%,currentColor 99%,transparent),radial-gradient(circle 1.5px at 50% 55%,currentColor 99%,transparent),radial-gradient(circle 1.5px at 78% 55%,currentColor 99%,transparent);opacity:.55}
+.tp-class .tp-composition{display:grid;grid-template-rows:auto auto minmax(0,1fr);align-content:start;gap:.34em;min-height:0;overflow:hidden}
 .tp-class :is(.tp-blocks,.tp-meta){display:flex;align-items:center;gap:.26em}
 .tp-class .tp-blocks button{padding:.28em .18em;border-radius:6px;font-size:.84em}
 .tp-class button.tp-block-more{flex:0 0 auto;padding:.28em .38em;color:#64748b;background:#f1f5f9}
@@ -1619,10 +1806,18 @@
 .tp-class .tp-context-block[data-source=压缩摘要]{color:#6b21a8;background:#f3e8ff;border-color:#e9d5ff}
 .tp-class .tp-context-block[data-change=新增]{border-color:#047857;box-shadow:inset 0 -2px 0 #059669}
 .tp-class .tp-context-block[data-change=变化]{border-color:#b45309;box-shadow:inset 0 -2px 0 #d97706}
-.tp-class .tp-added-strip{display:flex;align-items:center;gap:.24em;flex-wrap:wrap}
-.tp-class button.tp-added-chip{padding:.08em .44em;font-size:.78em;font-weight:650;border-radius:999px;background:#ecfdf5;border-color:#6ee7b7;color:#065f46;white-space:nowrap}
-.tp-class button.tp-added-chip:hover:not(:disabled){background:#d1fae5;border-color:#059669}
-.tp-class .tp-added-more{font-size:.76em;color:#047857;font-weight:600}
+.tp-class .tp-ctx-outline{min-height:0;overflow-x:hidden;overflow-y:auto;scrollbar-width:thin;border-top:1px dashed #cbd5e1;padding-top:.26em}
+.tp-class .tp-ctx-list{display:grid;gap:.2em}
+.tp-class button.tp-ctx-item{width:100%;padding:.2em .38em;border-radius:6px;border-color:#dbe5f2;background:#fff;text-align:left;font-size:.82em;color:#334155}
+.tp-class button.tp-ctx-item:hover:not(:disabled){background:#eff6ff;border-color:#93c5fd}
+.tp-class button.tp-ctx-item[data-change=新增]{background:#f0fdf7;border-color:#6ee7b7;border-inline-start:3px solid #059669}
+.tp-class button.tp-ctx-item[data-change=变化]{background:#fffbeb;border-color:#fcd34d;border-inline-start:3px solid #d97706}
+.tp-class .tp-ctx-row{display:flex;align-items:center;gap:.3em;flex-wrap:nowrap;overflow:hidden}
+.tp-class .tp-ctx-row .tp-role-pill{flex:none;font-size:.84em;padding:.04em .36em}
+.tp-class .tp-ctx-badge{flex:none;font-size:.78em;font-weight:700;padding:.02em .3em;border-radius:4px;background:#047857;color:#fff}
+.tp-class .tp-ctx-badge[data-change=变化]{background:#b45309}
+.tp-class .tp-ctx-text{flex:1 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#1e293b}
+.tp-class button.tp-ctx-gap{width:100%;padding:.14em .38em;border-style:dashed;border-color:#cbd5e1;background:#f8fafc;color:#64748b;font-size:.76em;text-align:center}
 .tp-class .tp-meta:not(:empty){justify-content:space-between;color:#475569;gap:.4em;flex-wrap:wrap}
 .tp-class button.tp-definitions{padding:.14em .5em;white-space:nowrap;font-size:.84em;font-weight:600;background:#fff;border-color:#93c5fd;color:#1e40af}
 .tp-class .tp-usage-wrap{display:inline-flex;align-items:center;gap:.4em;margin-inline-start:auto}
@@ -1632,12 +1827,12 @@
 @container composition (max-width:22em){.tp-class .tp-context-block small,.tp-class .tp-meter{display:none}}
 @container composition (max-width:19em){.tp-class .tp-context-block[data-mid=true]{display:none}}
 @container composition (max-width:15em){.tp-class .tp-meta{gap:.2em}.tp-class .tp-blocks{gap:.14em}.tp-class .tp-blocks button{font-size:.8em;padding:.22em .1em}}
-.tp-class .tp-fragment{display:grid;grid-template-columns:minmax(0,1fr);text-align:left;padding:.22em .35em;border-block:1px solid color-mix(in srgb,currentColor 16%,transparent)}
-.tp-class .tp-excerpt{white-space:nowrap;overflow:hidden;text-align:left}.tp-class .tp-excerpt span{display:inline-block}
-.tp-class .tp-evidence{flex:none;overflow-x:hidden;overflow-y:auto;height:43%;border-top:4px solid var(--ink);scrollbar-gutter:stable}
-.tp-class .tp-evidence aside{display:grid;gap:.55em;padding:.55em .7em}
+.tp-class .tp-fragment{display:grid;grid-template-columns:minmax(0,1fr);text-align:left;padding:.22em .35em;border-block:1px solid color-mix(in srgb,currentColor 16%,transparent);width:100%}
+.tp-class .tp-excerpt{white-space:nowrap;overflow:hidden;text-align:left;width:100%}.tp-class .tp-excerpt span{display:inline-block}
+.tp-class .tp-evidence{flex:none;overflow-x:hidden;overflow-y:auto;height:39%;border-top:4px solid var(--ink);scrollbar-gutter:stable}
+.tp-class .tp-evidence aside{display:grid;align-content:start;gap:.5em;padding:0 0 .65em}
 .tp-class .tp-evidence aside[data-zoom=true] :is(.tp-quote,.tp-resource-detail details>.tp-parts>strong){font-size:1.38em}
-.tp-class .tp-reader-head{display:grid;gap:.4em;padding-bottom:.5em;border-bottom:1px solid #e2e8f0}
+.tp-class .tp-reader-head{position:sticky;top:0;z-index:5;background:#fff;display:grid;gap:.38em;padding:.52em .7em .46em;border-bottom:1px solid #e2e8f0}
 .tp-class .tp-reader-top{justify-content:space-between;gap:.45em}
 .tp-class .tp-reader-title{color:#0f172a;font-size:1.02em;gap:.35em}
 .tp-class .tp-reader-actions{margin-inline-start:auto;gap:.3em;flex-wrap:nowrap}
@@ -1647,7 +1842,7 @@
 .tp-class .tp-reader-tabs button{border:0;background:transparent;padding:.22em .6em;border-radius:6px;font-size:.86em;font-weight:600;color:#475569}
 .tp-class .tp-reader-tabs button[aria-pressed=true]{background:#fff;color:#0f172a;box-shadow:0 1px 3px #0f172a18}
 .tp-class .tp-reader-tabs select{font:inherit;font-size:.84em;padding:.18em .4em;border-radius:6px;border:1px solid var(--line);background:#fff;color:#0f172a}
-.tp-class .tp-reader-content{display:grid;gap:.45em}
+.tp-class .tp-reader-content{display:grid;gap:.45em;padding:0 .7em}
 .tp-class button.tp-jump-prev{justify-self:start;font-size:.84em;padding:.22em .55em;margin-bottom:.2em;background:#f8fafc}
 .tp-class .tp-parts{display:grid;gap:.18em;text-align:start;width:100%}
 .tp-class .tp-parts summary{cursor:pointer;padding:.3em .42em;background:transparent;color:#334155;border-radius:5px;display:flex;align-items:center;gap:.38em;flex-wrap:wrap;font-size:.9em;font-weight:600}
@@ -1663,7 +1858,18 @@
 .tp-class .tp-change-pill{font-size:.78em;padding:.05em .4em;border-radius:4px;background:#047857;color:#fff}
 .tp-class .tp-part[data-change=移除] .tp-change-pill{background:#be123c}
 .tp-class .tp-part[data-change=变化] .tp-change-pill{background:#b45309}
-.tp-class .tp-part-title{color:#1e293b}
+.tp-class .tp-part-title{color:#1e293b;display:inline-flex;align-items:center;gap:.32em}
+.tp-class .tp-env-count{font-size:.8em;font-weight:700;padding:.04em .38em;border-radius:999px;background:#cffafe;color:#155e75}
+.tp-class .tp-call-preview{color:#3730a3;font-size:.92em;border-left-color:#818cf8;background:#f5f7ff;border-radius:0 5px 5px 0}
+.tp-class .tp-range-tag{font-size:.82em;font-weight:600;padding:.14em .48em;border-radius:5px;background:#eef3f9;color:#334155;border:1px solid #d5dfec}
+.tp-class .tp-diff{display:grid;gap:.36em;padding:0;border-left:0}
+.tp-class .tp-diff-block{display:grid;gap:.16em;padding:.34em .52em;border-radius:6px;border-left:3.5px solid #94a3b8}
+.tp-class .tp-diff-before{background:#fef2f2;border-left-color:#dc2626;color:#7f1d1d}
+.tp-class .tp-diff-after{background:#ecfdf5;border-left-color:#059669;color:#065f46}
+.tp-class .tp-diff-label{font-size:.8em;font-weight:700;letter-spacing:.02em;opacity:.88}
+.tp-class .tp-diff-text{color:#0f172a;white-space:pre-wrap;overflow-wrap:anywhere}
+.tp-class del.tp-diff-hl{text-decoration:none;background:#fecaca;color:#991b1b;padding:0 2px;border-radius:3px;font-weight:700}
+.tp-class ins.tp-diff-hl{text-decoration:none;background:#a7f3d0;color:#065f46;padding:0 2px;border-radius:3px;font-weight:700}
 .tp-class .tp-part{position:relative;padding:.3em .42em;border-bottom:1px solid #e6edf5;border-left:3px solid #94a3b8;border-radius:0 5px 5px 0;background:transparent;display:grid;gap:.2em}
 .tp-class .tp-part:has(.tp-part-loc)>details>summary{padding-right:7.2em}
 .tp-class button.tp-part-loc{position:absolute;top:.3em;right:.35em;padding:.12em .44em;font-size:.78em;font-weight:600;color:#475569;background:#f8fafc;border-color:#d5dfec;border-radius:5px}
@@ -1676,7 +1882,8 @@
 .tp-class .tp-kept-group>.tp-part{background:#fff}
 .tp-class .tp-body{display:grid;gap:.26em;padding-top:.2em}
 .tp-class .tp-find{background:#f8fafc;padding:.22em .34em;border:1px solid #dbe4ef;border-radius:6px;gap:.28em}
-.tp-class .tp-find-slim{background:transparent;border:0;padding:0;gap:.28em}
+.tp-class .tp-find-slim{background:transparent;border:0;padding:0;gap:.38em}
+.tp-class .tp-body-label{font-size:.86em;font-weight:650;color:#475569}
 .tp-class button.tp-find-toggle{padding:.12em .42em;font-size:.78em;color:#475569;background:#f8fafc;border-color:#d5dfec}
 .tp-class .tp-find input{flex:1 1 7em;color:inherit;background:#fff;border:1px solid var(--line);padding:.18em .4em;font:inherit;font-size:.85em;border-radius:4px}
 .tp-class .tp-find button{padding:.16em .44em;font-size:.8em}
@@ -1733,16 +1940,18 @@
  .tp-class :is(.tp-dispatch,.tp-context){padding:.24em;gap:.2em}
  .tp-class .tp-handoff{flex-direction:column;font-size:.94em}.tp-class .tp-params{font-size:.88em;gap:.15em}
 }
-@container cutaway (min-width:720px){
- .tp-class .tp-scene{min-height:19em;grid-template-columns:minmax(0,.86fr) 1.6em minmax(0,1.72fr) 1.6em minmax(0,1.06fr) 1.2em minmax(0,1.24fr);grid-template-rows:minmax(0,1fr) 2.2em minmax(0,1fr);grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
+@container cutaway (min-width:840px){
+ .tp-class .tp-scene{min-height:19em;grid-template-columns:minmax(0,1.06fr) 2.7em minmax(0,1.52fr) 2.7em minmax(0,1.05fr) 2.1em minmax(0,1.25fr);grid-template-rows:minmax(0,1fr) 2.2em minmax(0,1fr);grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
  .tp-class .tp-board[data-expanded=true] .tp-scene{min-height:17.5em}
  .tp-class .tp-slot{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);gap:.34em}
  .tp-class .tp-dispatch{padding:.26em .42em;gap:.18em}
  .tp-class .tp-dispatch-body{justify-content:space-between}
  .tp-class .tp-barrier-text{display:inline}
 }
-@container cutaway (min-width:1050px){
- .tp-class .tp-scene{grid-template-columns:minmax(0,.9fr) 2em minmax(0,1.9fr) 2em minmax(0,1.1fr) 1.4em minmax(0,1.32fr);padding:.75em}
+@container cutaway (min-width:1120px){
+ .tp-class .tp-scene{grid-template-columns:minmax(0,1.12fr) 3em minmax(0,1.62fr) 3em minmax(0,1.1fr) 2.3em minmax(0,1.35fr);padding:.75em}
+}
+@container space (min-width:340px){
  .tp-class .tp-resource-row{grid-template-columns:minmax(0,1fr) auto;gap:.45em}
  .tp-class .tp-resource .tp-action{justify-content:end;white-space:nowrap;flex:none}
  .tp-class .tp-resource[data-recent=true] .tp-action::after{margin-inline-start:.2em}
@@ -1755,6 +1964,7 @@
 }
 @container teaching (max-width:1159px){
  .tp-class .tp-main:has(.tp-evidence) .tp-slot{font-size:.88em;gap:.25em;padding:.28em}
+ .tp-class .tp-main:has(.tp-evidence) .tp-ctx-outline{display:none}
 }
 @container teaching (max-width:520px){
  .tp-class .tp-toggle-text{display:none}
@@ -1774,7 +1984,7 @@
  .tp-class .tp-evidence{width:clamp(360px,36%,480px);height:100%;border-top:1px solid var(--line);border-left:4px solid var(--ink);font-size:.92em}
 }
 @container teaching (min-width:740px){
- .tp-class[data-large=true] :is(.tp-board,.tp-setup){font-size:clamp(17px,1.35cqi,22px)}
+ .tp-class[data-large=true] :is(.tp-board,.tp-setup){font-size:clamp(17px,min(1.35cqi,1.55cqb),30px)}
 }
 @media (prefers-reduced-motion:no-preference){
  .tp-class [data-motion=true] .tp-packet{animation:tp-travel .65s cubic-bezier(.3,0,.2,1) both}
