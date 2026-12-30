@@ -23,6 +23,6 @@
 - [x] 4.1 IP-07 运行 `node --test && node examples/demo.mjs && git diff --check && openspec validate connect-current-conversation --strict --no-interactive`；审阅含未跟踪文件的实际差异，独立复核授权争用、清屏和泄露边界。同步项目说明、决定、能力矩阵与状态，标明旧变更冲突。
 - [ ] 4.2 IP-07 逐项核对 C-01 至 C-05、场景和实际证据，按 `openspec instructions delivery --change connect-current-conversation --json` 完成交付记录。中途交接也要记录失败、阻塞和续做条件；必要验收或审查不完整时不勾本项。
 
-## 续做入口
+## 归档交接 · 2026-12-30
 
-审阅通过后从 1.1 开始，对照 [调查结论](investigation.md#结论与承接) 和 [验收证据矩阵](implementation-plan.md#6-验收证据矩阵)。
+保留 7/11。3.1、3.2 已有部分实测，3.3 缺教师现场结论，4.2 按原判据不勾选。见[收尾记录](delivery.md#验收结论)及[验收证据矩阵](implementation-plan.md#6-验收证据矩阵)。后续如继续现场验收，另行确认范围和授权。

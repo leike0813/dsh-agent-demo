@@ -37,7 +37,7 @@ export function apply(ctx, config = {}) {
       return (owner, event) => {
         if (epoch !== generation || !active || active.stopped || owner !== bound.session) return
         try {
-          if (sessions && sessions.get(owner.id) !== owner) return revoke()
+          if (sessions && !channel?.observing(owner)) return
           const revision = active.revision
           active.accept(owner, event)
           if (revision !== active.revision) channel?.notify(owner)
@@ -48,7 +48,7 @@ export function apply(ctx, config = {}) {
       const modules = [...ctx.loader.entries()].filter(e => e.options.name === '@deepseek-ai/dsh-llm')
       const marked = modules.length === 1 && modules[0].moduleNamespace?.isAgentLoopRequest
       if (typeof marked !== 'function') throw Error()
-      const valid = () => epoch === generation && active && !active.stopped
+      const valid = () => epoch === generation && active && !active.stopped && channel?.observing(bound.session)
       const failed = () => {
         if (!valid()) return
         active.gap()
@@ -95,7 +95,8 @@ export function apply(ctx, config = {}) {
     for (const existing of instances) existing.revoke()
     instances.add(api)
     ctx.inject?.(['connection', 'sessions', 'webServer', 'sessionData'], web => {
-      const current = bridge(web, { attach, clear, snapshot, halt: () => active?.gap('容量已满'),
+      const current = bridge(web, { attach, clear, snapshot, page: (id, page) => active?.page(id, page),
+        halt: () => active?.gap('容量已满'),
         available: () => controller() === api && !active }, config.materials)
       web.connection.rpc.handle('/teaching-probe', current.handle)
       channel = current

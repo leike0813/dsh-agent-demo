@@ -5,6 +5,103 @@ import { observe } from '../probe/observe.mjs'
 import { lines, event, call, result, end } from '../examples/events.mjs'
 
 const owner = { id: 'PRIVATE-session', seq: 0 }
+const full = { version: 2, context: true, dialogue: true, materials: new Map(), verifiedAdditions: true }
+
+function recording() {
+  const scope = observe(owner, 'control', true, full)
+  let seq = 0, step = 0
+  function emit(type, data, extra) {
+    const item = { seq: seq++, type, data, ...extra }
+    scope.accept(owner, item)
+    return item.seq
+  }
+  function assemble(messages) {
+    const position = { turn: 1, step: ++step }, signal = new AbortController().signal
+    emit('step/start', position)
+    scope.boundary.prepare({ ...position, signal, agent: { session: owner } })
+    scope.boundary.capture({ sessionId: owner.id, signal, messages }, () => true, () => owner)
+  }
+  const prompt = { role: 'user', source: { kind: 'user-rpc' }, content: [{ type: 'text', text: '请计算' }] }
+  const model = { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: '测量 32.6 MPa' }] }
+  emit('turn/start', { turn: 1 })
+  const question = emit('user/message', prompt)
+  assemble([prompt])
+  const reply = emit('assistant/message', { turn: 1, step, message: model, usage: { inputTokens: 8, cacheWriteTokens: 7 } })
+  emit('step/end', { turn: 1, step })
+  const view = () => teaching(scope.snapshot(), full)
+  return { emit, question, reply, scope, view, assemble, model, prompt }
+}
+
+test('压缩对照只基于实际替换，保留范围、遗漏和引用状态，独立等候后续主调用', () => {
+  const { emit, question, reply, view, assemble, scope, model } = recording()
+  const before = view().requests.at(-1)
+  assert.equal(before.inputTokens, 15)
+  assert.equal(before.usageSeq, reply)
+  const lifecycle = { turn: 1, compactionId: 'PRIVATE-id' }
+  const shadowedSeqs = [question, reply], shadowedRange = { start: question, end: reply }
+  emit('compaction/start', lifecycle)
+  let reads = 0
+  emit('compaction/summary', { ...lifecycle, shadowedRange, shadowedSeqs, omittedSeqs: [reply], llmStreamCall: true,
+    toolResultLimits: { thresholdChars: 3, headChars: 1, tailChars: 1 }, get rawOutput() { reads++ }, get summary() { reads++ } })
+  assert.equal(view().records.at(-1).auxiliary, true)
+  assert.equal(view().requests.length, 1)
+  const checkpoint = { role: 'user', source: { kind: 'compact-checkpoint', compactionId: lifecycle.compactionId },
+    content: [{ type: 'text', text: '<compacted-summary>应力测量</compacted-summary><recent-messages>PRIVATE</recent-messages>' }] }
+  const checkpointSeq = emit('user/message', checkpoint, { surfaceOp: { op: 'replace', startSeq: question, endSeq: reply }, sourceEventSeqs: shadowedSeqs })
+  emit('compaction/end', lifecycle)
+  const pending = view()
+  assert.deepEqual(pending.requests, [before])
+  const operation = pending.records.at(-2)
+  assert.equal(operation.kind, 'compaction_replaced')
+  assert.equal(operation.before, before.id)
+  assert.deepEqual(operation.shadowed, [question, reply])
+  assert.deepEqual(operation.omitted, [reply])
+  assert.ok(operation.cut && operation.quoted)
+  assert.equal(scope.page(operation.originals[1].body.id).text, '测量 32.6 MPa')
+  assert.equal(scope.page(operation.body.id).text, '应力测量')
+  assert.equal(reads, 0)
+  assert.equal(pending.records.filter(row => row.kind === 'prompt_received').length, 1)
+  const secondId = 'PRIVATE-next'
+  emit('compaction/start', { compactionId: secondId, turn: null })
+  emit('compaction/summary', { compactionId: secondId, shadowedRange: { start: checkpointSeq, end: checkpointSeq }, shadowedSeqs: [checkpointSeq] })
+  const next = { ...checkpoint, source: { ...checkpoint.source, compactionId: secondId } }
+  emit('user/message', next, { surfaceOp: { op: 'replace', startSeq: checkpointSeq, endSeq: checkpointSeq } })
+  emit('compaction/end', { compactionId: secondId, turn: null })
+  assert.equal(view().records.at(-2).before, undefined)
+  assemble([next, model])
+  const completed = view(), latest = completed.requests.at(-1)
+  assert.equal(completed.requests.length, 2)
+  assert.equal(latest.parts[0].source, '压缩摘要')
+  assert.equal(latest.parts[0].compact, completed.records.at(-3).compact)
+  assert.notEqual(latest.parts[0].compact, operation.compact)
+  assert.equal(latest.delta ?? latest.verified, undefined)
+  assert.equal(latest.parts[1].seq, reply)
+  assert.doesNotMatch(JSON.stringify(completed), /PRIVATE|rawOutput|应力测量/)
+})
+
+test('失败、取消、裁剪及证据不符不生成替换记录或跨界普通差异', () => {
+  for (const kind of ['cancel', 'prune', 'source', 'between', 'range', 'cited']) {
+    const { emit, question, view, assemble } = recording()
+    const compactionId = 'PRIVATE-op', event = { compactionId, turn: 1 }
+    if (kind === 'prune') emit('compaction/prune', {})
+    else {
+      emit('compaction/start', event)
+      if (kind !== 'cancel') {
+        emit('compaction/summary', { compactionId, shadowedRange: { start: question, end: question }, shadowedSeqs: [question] })
+        if (kind === 'between') emit('unrelated', {})
+        emit('user/message', { role: 'user', source: { kind: 'compact-checkpoint', compactionId: kind === 'source' ? 'mismatch' : compactionId } },
+          { surfaceOp: { op: 'replace', startSeq: question, endSeq: kind === 'range' ? 123 : question }, sourceEventSeqs: kind === 'cited' ? [] : [question] })
+      }
+      emit('compaction/end', { ...event, error: 'PRIVATE' })
+      assert.equal(view().records.at(-1).failed, true)
+    }
+    assemble([])
+    const current = view()
+    assert.ok(!current.records.some(row => row.kind === 'compaction_replaced'))
+    assert.equal(current.requests[1].delta ?? current.requests[1].verified, undefined)
+    assert.doesNotMatch(JSON.stringify(current), /PRIVATE/)
+  }
+})
 function run(material, ...events) {
   const scope = observe(owner, material)
   for (const e of events) scope.accept(owner, e)

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { call, result, lines } from './events.mjs'
+import { tap } from '../probe/context.mjs'
 
 // Only the loopback carrier, registry and admitted owner are stand-ins. Use the
 // installed Client codec and the handler registered by the actual Host plugin.
@@ -33,7 +35,7 @@ export async function transport(ctx, installConnection) {
       return
     }
     assert.ok(response.ok, '隔离示教通道拒绝 ' + method)
-    assert.doesNotMatch(JSON.stringify(response.value), /PRIVATE|teaching-[ab]|\.txt|local-test|fixture|请简短回答/)
+    assert.ok(!/PRIVATE|teaching-[ab]|\.txt|local-test|fixture|请简短回答/.test(JSON.stringify(response.value)), '隔离响应含未授权内容')
     return response.value
   }
 }
@@ -158,4 +160,149 @@ export async function verifyRpc(ctx, installConnection, entry, b, target, restor
   assert.ok(received.records.at(-1).added)
   await send('stop', lease)
   idle()
+}
+
+// checkLoop only: the adapter and both tools are in-memory, with no provider
+// plugin, credential, filesystem access or Session persistence.
+export async function verifyModelContext(ctx, send, { LlmAdapter, createUserMessage, validate }) {
+  const agentOptions = { provider: 'local-lab', model: 'classroom' }
+  const content = { version: 2, dialogue: true, context: true, materials: [], verifiedAdditions: true }
+  const question = '请测量这个盒子。', answer = '测量完成。', unapproved = 'PRIVATE reading'
+  const before = 'Begin measurements.\n' + 'Keep units with each measurement.\n'.repeat(130).slice(0, 4070)
+  const after = ' 32.6 MPa, 12.4%.\nEnd measurements.'
+  const instruction = before + ' C:\\Demo\\PRIVATE.csv' + after
+  const parameters = { type: 'object', required: ['box'], additionalProperties: false, properties: {
+    box: { type: 'object', required: ['unit', 'size'], additionalProperties: false, properties: {
+      unit: { type: 'string', enum: ['mm', 'cm'] }, size: { type: 'integer' },
+    } },
+  } }
+  const definitions = [
+    { name: 'measure_box', description: 'Measure a box.', parameters },
+    { name: 'compare_box', description: 'Compare with the reference box.', parameters },
+  ]
+  const args = { box: { unit: 'mm', size: 17 } }
+  const block = { type: 'tool-call', id: 'box-call', name: definitions[0].name, arguments: JSON.stringify(args) }
+  const stack = new AsyncDisposableStack()
+  let inputs, executions, outcome, approvals, results
+  class Local extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 8192 } } }
+    async *stream({ messages, tools, signal }) {
+      signal.throwIfAborted()
+      inputs.push({ messages: messages.map(({ role, content }) => ({ role, content })), tools })
+      if (inputs.length === 1) {
+        yield { type: 'block-start', index: 0, blockType: block.type }
+        yield { type: 'tool-call-delta', index: 0, id: block.id, name: block.name, argumentsDelta: block.arguments }
+        yield { type: 'block-end', index: 0, block }
+        yield { type: 'usage', usage: { inputTokens: 1200, cacheReadTokens: 80, cacheWriteTokens: 20, outputTokens: 17 } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      assert.equal(inputs.length, 2)
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: answer }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
+      yield { type: 'finish', reason: { kind: 'stop' } } // Deliberately no usage.
+    }
+  }
+  async function run(setting) {
+    inputs = []; executions = []; approvals = []; results = []
+    let faults = 0
+    const handle = await ctx.agents.create({ sessionId: randomUUID(), agentOptions })
+    await using runScope = new AsyncDisposableStack()
+    runScope.defer(() => handle.dispose())
+    const { agent } = handle
+    if (setting === 'fault') runScope.defer(ctx.on('llm/stream', tap(() => { throw Error('observation') }, () => faults++)))
+    const lease = setting !== 'off' && await send('prepare', { sessionId: agent.session.id, content })
+    if (lease) runScope.defer(() => send('stop', lease))
+    const initial = lease && await send('start', lease)
+    agent.followup(createUserMessage({ source: { kind: 'user-rpc' }, content: [{ type: 'text', text: question }] }))
+    await agent.whenIdle()
+    assert.equal(inputs.length, 2)
+    assert.equal(faults, setting === 'fault' ? 2 : 0)
+    assert.deepEqual(approvals, [[block.name, block.id]])
+    const allowed = outcome === 'allowed-once'
+    assert.deepEqual(results, [allowed ? undefined : outcome === 'rejected' ? 'APPROVAL_REJECTED' : 'APPROVAL_CANCELLED'])
+    assert.deepEqual(executions, allowed ? [{ name: block.name, arguments: args }] : [])
+    if (lease && allowed) await inspect({ ...lease, reader: initial.reader }, initial.revision)
+    return inputs
+  }
+  async function inspect(reader, previous) {
+    const { view, revision } = await send('watch', { ...reader, revision: previous })
+    await validate(view, content)
+    assert.ok(view.version === 2 && !view.stopped && !view.gaps.length && view.requests.length === 2)
+    async function read({ body }) {
+      assert.ok(body && body.pages > 0 && body.pages <= 8 && !body.truncated)
+      let text = ''
+      for (let page = 0; page < body.pages; page++) {
+        const part = await send('page', { ...reader, revision, id: body.id, page })
+        assert.ok(part.page === page && part.pages === body.pages && part.masked === body.masked && !part.truncated)
+        text += part.text
+      }
+      assert.ok(!/PRIVATE|Demo|\.csv/.test(text))
+      return text
+    }
+    const [first, second] = view.requests
+    assert.ok(first.turn === second.turn && second.step === first.step + 1 && !first.delta && !first.verified)
+    const calls = view.records.filter(r => r.kind === 'tool_request')
+    const returned = view.records.find(r => r.kind === 'tool_result_success')
+    const replies = view.records.filter(r => r.kind === 'model_reply')
+    assert.ok(calls.length === 1 && calls[0].name === block.name && returned?.requestSeq === calls[0].seq)
+    assert.ok(replies.length === 2 && first.after < replies[0].seq && replies[0].seq < calls[0].seq &&
+      calls[0].seq < returned.seq && returned.seq <= second.after && second.after < replies[1].seq)
+    assert.ok(await read(first.parts.find(p => p.source === '当前提问')) === question)
+    assert.ok(await read(replies[1]) === answer)
+    assert.ok(isDeepStrictEqual(JSON.parse(await read(calls[0])), executions[0]))
+    assert.ok(!returned.body && !returned.fragmentId && view.records.at(-1).kind === 'turn_ended')
+    assert.ok(first.inputTokens === 1300 && first.usageSeq === replies[0].seq && second.inputTokens === undefined && second.usageSeq === undefined)
+    for (const [i, request] of view.requests.entries()) {
+      assert.ok(request.model === agentOptions.model && request.contextWindow === 8192)
+      const messages = request.parts.filter(p => p.role !== 'definition')
+      const tools = request.parts.filter(p => p.role === 'definition')
+      assert.deepEqual(messages.map(p => p.role), inputs[i].messages.map(m => m.role))
+      assert.deepEqual(tools.map(p => p.name), inputs[i].tools.map(t => t.name))
+      for (const [j, tool] of tools.entries()) {
+        const schema = JSON.parse(await read(tool))
+        assert.ok(isDeepStrictEqual(schema, inputs[i].tools[j]))
+      }
+      const system = messages.find(p => p.role === 'system')
+      const text = await read(system)
+      assert.ok(system.body.masked && system.body.pages > 1 && text.startsWith(before) && text.endsWith(after))
+      assert.ok(messages.some(p => p.source === '运行上下文' && !p.body && !p.fragmentId))
+    }
+    const added = second.parts.filter(p => p.role === 'assistant' || p.role === 'tool')
+    assert.deepEqual(added.map(p => p.seq), [replies[0].seq, returned.seq])
+    assert.ok(isDeepStrictEqual(JSON.parse(await read(added[0])), executions[0]))
+    assert.ok(!added[1].body && !added[1].fragmentId)
+    assert.equal(second.delta.from, first.id)
+    assert.deepEqual(second.delta.added, added.map(p => p.id))
+    const page = { ...reader, revision, id: first.parts.find(p => p.role === 'system').body.id, page: 0 }
+    await send('page', { ...page, revision: previous }, 'teaching/closed')
+    await send('hide', reader)
+    await send('page', page, 'teaching/closed')
+  }
+  try {
+    stack.defer(ctx.systemPrompt.section({ name: 'box-rules', order: 1, complete: true, text: instruction }))
+    stack.defer(ctx.systemPrompt.context({ name: 'box-runtime', order: 1, required: true, text: 'PRIVATE context' }))
+    stack.defer(ctx.llm.registerAdapter([agentOptions.provider], new Local()))
+    for (const definition of definitions) stack.defer(ctx.tools.register({ ...definition,
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+      async execute(args) { executions.push({ name: definition.name, arguments: args }); return unapproved },
+    }))
+    // Isolated loop only. Exercise the real tool pipeline; the approval UI is a fixture.
+    assert.equal(ctx.get('approval'), undefined)
+    ctx.provide('approval', { async request({ toolName, callId }) {
+      approvals.push([toolName, callId])
+      return outcome
+    } })
+    stack.defer(ctx.on('tools/pre-execute', async (exec, next) => exec.name === block.name ? { kind: 'ask' } : next()))
+    stack.defer(ctx.on('tools/result', (_, result) => { results.push(result.error?.info?.code) }))
+    for (outcome of ['allowed-once', 'rejected', 'cancelled']) {
+      const baseline = await run('off')
+      assert.ok(baseline.every(input => input.tools.length === 2 && input.messages.some(m => m.role === 'system' &&
+        m.content.some(b => b.text === instruction))))
+      assert.ok(!baseline[0].messages.some(m => m.role === 'assistant' || m.role === 'tool'))
+      assert.equal(baseline[1].messages.some(m => m.role === 'tool' && m.content.some(b => b.text === unapproved)), outcome === 'allowed-once')
+      for (const setting of ['on', 'fault']) assert.ok(isDeepStrictEqual(await run(setting), baseline), '观察开关改变了适配器输入')
+    }
+  } finally { await stack.disposeAsync() }
 }

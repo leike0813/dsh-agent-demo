@@ -143,7 +143,7 @@ async function check(ctx, load) {
 async function checkLoop(ctx, load) {
   const { LlmAdapter, createUserMessage, isAgentLoopRequest } = await load('dsh-llm')
   const { installConnection } = await load('dsh-client-connection/client')
-  const { transport } = await import('./verify-rpc.mjs')
+  const { transport, verifyModelContext } = await import('./verify-rpc.mjs')
   const send = await transport(ctx, installConnection)
   // Exercise the same non-DOM validation, timeline and selection used by the board.
   const { validate, timeline, focus } = runInNewContext(
@@ -327,6 +327,7 @@ async function checkLoop(ctx, load) {
   for (const setting of ['on', 'fault']) assert.deepEqual(await run(setting), baseline)
   await run('runtime')
   await run('resume')
+  await verifyModelContext(ctx, send, { LlmAdapter, createUserMessage, validate })
 }
 
 async function verify() {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { context } from './context.mjs'
-import { evidence, fragment, reviewedResult } from './evidence.mjs'
+import * as safe from './evidence.mjs'
+import { library } from './window.mjs'
 
 // Only the approved line's fingerprint ships with the probe, never the answer.
 const approved = '370b6ef254cfae66f878e673e1e7720ffe52ea72c26e70d8a142e9dbff8350bf'
@@ -55,7 +56,7 @@ function dialogue(message, role, row) {
     if (typeof value !== 'string' || text.length + value.length > 32768) return
     text += value
   }
-  return fragment(row.seq, role === 'user' ? '提问' : '回答', text)
+  return safe.fragment(row.seq, role === 'user' ? '提问' : '回答', text)
 }
 
 function selected(data, grants) {
@@ -79,38 +80,91 @@ function selected(data, grants) {
 // Private scope: the caller owns the subscription and discards this scope on stop.
 export function observe(session, material, live = false, content) {
   if (!['A', 'B', 'control'].includes(material) || !session) return null
+  const expanded = content?.version === 2
+  if (expanded && (!content.context || !content.dialogue || !(content.materials instanceof Map) || material !== 'control')) return null
+  const store = expanded && library()
   const id = session.id, floor = session.seq
   if (!identity(id) || !index(floor)) return null
   const start = performance.now()
   const rows = [], seen = new Set(), gaps = new Set(), calls = new Map()
   const source = live ? '实测' : '模拟'
-  let stopped = false, publicPrompt = false
+  let stopped = false, publicPrompt = false, windowed = false, nextCall = 0, revision = 0, expected = floor, published
   function gap(reason = '观测异常') {
     gaps.add(reason)
     stopped = true
   }
-  const boundary = content?.context ? context(session, gap) : undefined
+  const boundary = content?.context ? context(session, gap, store) : undefined
+
+  function admit(row, body, source) {
+    if (!body) return
+    row.body = store.save(body)
+    boundary.associate(row.seq, row.body)
+    if (source) {
+      const points = Array.from(body.text.slice(0, 1025))
+      let text = points.slice(0, 512).join('')
+      if (source === '材料') text = text.replace(/\n\d{0,6}:? ?$/u, '')
+      if (text.trim()) row.fragment = { id: row.seq, source, text,
+        partial: source === '材料' || body.masked || body.truncated || points.length > 512 }
+    }
+  }
+
+  function slide() {
+    if (rows.length <= limits.records) return
+    windowed = true
+    // Prefer whole turns, then whole steps. Very large parallel batches can
+    // still straddle the window; a retained result must then lose its detail.
+    let complete = rows.findIndex(row => row.type === 'turn/end')
+    if (complete < 0) complete = rows.findIndex(row => row.type === 'step/end')
+    rows.splice(0, complete >= 0 && complete < limits.records / 2 ? complete + 1 : 1)
+    const first = rows[0].seq
+    for (const [key, call] of calls) {
+      if (call.result?.seq < first || !call.result && (!call.request || call.request.seq < first && calls.size > limits.records)) calls.delete(key)
+    }
+    boundary.trim(first)
+  }
 
   function accept(owner, event) {
     if (stopped || owner !== session) return
+    const last = rows.at(-1), previousIssues = gaps.size
     try {
       if (owner.id !== id) return
       const { seq } = event
       if (!index(seq)) { gaps.add('序号未知'); return }
-      if (seq < floor || seen.has(seq)) return
-      if (seq !== floor + seen.size) gaps.add('序号缺口或乱序')
+      if (seq < floor || seen.has(seq) || expanded && seq < expected) return
+      if (seq !== expected) gaps.add('序号缺口或乱序')
+      if (expanded && seen.size === limits.events) seen.delete(seen.keys().next().value)
       seen.add(seq)
+      expected = expanded ? seq + 1 : floor + seen.size
       const type = event.type
-      boundary?.event(event)
+      if (expanded && type === 'turn/start' && (gaps.size || [...calls.values()].some(c => c.conflict || !c.request || !c.result))) {
+        // Resume from a clean turn, never carry a disputed identity or baseline across the gap.
+        windowed = true
+        rows.length = 0
+        calls.clear()
+        gaps.clear()
+        boundary.reset(seq)
+      }
+      const compact = boundary?.event(event)
+      if (compact?.replacedResult) return
       const row = { seq, ms: Math.floor(performance.now() - start),
         batch: owner.currentBatchPublication === event, visibility: '隐藏' }
+      if (compact) {
+        if (compact.type === 'compaction/replaced') {
+          const body = excerptOf(() => safe.messageBody(event.data))
+          admit(row, body)
+          if (body?.quoted) row.quoted = true
+        }
+        rows.push({ ...row, ...compact })
+        return
+      }
       if (type === 'user/message') {
         const { source, role } = event.data
         // Web prompts use user-rpc; the host only records a principal for non-owners.
         if ((source?.kind === 'user' || source?.kind === 'user-rpc') && source.principal === undefined &&
             (role === undefined || role === 'user')) {
           publicPrompt = role === 'user'
-          if (content?.dialogue) row.fragment = excerptOf(() => dialogue(event.data, 'user', row))
+          if (expanded) admit(row, excerptOf(() => safe.messageBody(event.data)), '提问')
+          else if (content?.dialogue) row.fragment = excerptOf(() => dialogue(event.data, 'user', row))
           rows.push({ ...row, type })
         } else if (source?.principal !== undefined) publicPrompt = false
         // Host reminders can follow an admitted prompt. They neither grant nor revoke it.
@@ -132,14 +186,20 @@ export function observe(session, material, live = false, content) {
         row.step = step
         if (type === 'assistant/message') {
           row.interrupted = data.interrupted === true
-          if (content?.dialogue && publicPrompt && !row.interrupted) row.fragment = excerptOf(() => dialogue(data.message, 'assistant', row))
+          if (content?.dialogue && publicPrompt && !row.interrupted) {
+            if (expanded) admit(row, excerptOf(() => safe.messageBody(data.message)), '回答')
+            else row.fragment = excerptOf(() => dialogue(data.message, 'assistant', row))
+          }
         }
         if (type === 'tool/call' || type === 'tool/result') tool(row, data)
       }
       rows.push(row)
     } catch { gaps.add('观测异常') }
     finally {
-      if (seen.size >= limits.events || rows.length >= limits.records || calls.size >= limits.calls) {
+      if (expanded) {
+        if (rows.at(-1) !== last || gaps.size !== previousIssues) revision++
+        slide()
+      } else if (seen.size >= limits.events || rows.length >= limits.records || calls.size >= limits.calls) {
         stopped = true
         gaps.add('容量已满')
       }
@@ -155,7 +215,7 @@ export function observe(session, material, live = false, content) {
       return
     }
     const token = `${row.turn}/${row.step}/${key}`
-    if (!calls.has(token)) calls.set(token, { alias: calls.size + 1 })
+    if (!calls.has(token)) calls.set(token, { alias: ++nextCall })
     const call = calls.get(token)
     row.call = call.alias
     if (call[request ? 'request' : 'result'] || call.conflict) {
@@ -173,6 +233,10 @@ export function observe(session, material, live = false, content) {
       row.schedule = material !== 'control' && target(data)
       const choice = selected(data, content?.materials)
       if (choice) { row.read = choice.read; call.grant = choice.grant }
+      if (expanded) {
+        row.name = safe.safeName(data.name)
+        admit(row, excerptOf(() => safe.callBody(data)))
+      }
       call.request = row
       return
     }
@@ -185,35 +249,52 @@ export function observe(session, material, live = false, content) {
     }
     if (call.grant && !call.conflict) {
       if (failed === true && data.error?.code === 'FS_NOT_FOUND') row.error = '文件未找到'
-      if (row.outcome === '成功') row.fragment = excerptOf(() => reviewedResult(message.content, call.grant, call.request.read, row.seq))
+      if (row.outcome === '成功') {
+        if (expanded) admit(row, excerptOf(() => safe.reviewedBody(message.content, call.grant, call.request.read)), '材料')
+        else row.fragment = excerptOf(() => safe.reviewedResult(message.content, call.grant, call.request.read, row.seq))
+      }
     }
     call.result = row
   }
 
   function snapshot() {
-    const missing = new Set(gaps)
-    const actions = Array.from(calls.values(), ({ alias, request, result, conflict }) => {
+    const missing = new Set(gaps), orphaned = new Set()
+    const actions = []
+    for (const { alias, request, result, conflict } of calls.values()) {
+      if (expanded && request?.seq < rows[0]?.seq) {
+        if (!result) continue
+        orphaned.add(result.seq)
+      }
       if (conflict) missing.add('调用冲突')
       if (!request) missing.add('缺少请求')
       if (request && !result && rows.some(r => r.turn === request.turn && r.type === 'turn/end')) {
         missing.add('轮次结束但未见返回')
       }
-      return { call: alias, request: request?.seq, result: result?.seq, executionStart: '未知',
-        status: conflict || !request ? '无法归属' : result?.outcome ?? '已请求' }
-    })
+      actions.push({ call: alias, request: request?.seq, result: result?.seq, executionStart: '未知',
+        status: conflict || !request ? '无法归属' : result?.outcome ?? '已请求' })
+    }
     const records = rows.map(row => {
-      if (!missing.size && !stopped) return { ...row }
-      const { text, fragment, read, ...rest } = row
+      if (!missing.size && !stopped && !orphaned.has(row.seq)) return row.originals ? { ...row, originals: row.originals.map(o => ({ ...o })) } : { ...row }
+      const { text, fragment, read, body, originals, name, ...rest } = row
       return { ...rest, visibility: '隐藏' }
     })
     const issues = [...missing]
-    const detail = content ? { version: 1, requests: !missing.size && !stopped && boundary ? boundary.snapshot() : [] } : {}
-    return { source, records, actions, gaps: issues, stopped, ...detail, ...evidence(records, actions, issues) }
+    const detail = content ? { version: expanded ? 2 : 1, requests: !missing.size && !stopped && boundary ? boundary.snapshot(orphaned) : [] } : {}
+    if (expanded) {
+      detail.windowed = windowed || boundary.windowed
+      store.retain(records, detail.requests)
+      published = revision
+    }
+    return { source, records, actions, gaps: issues, stopped, ...detail, ...safe.evidence(records, actions, issues) }
   }
   function disconnect() {
     gaps.add('观测中断')
     stopped = true
   }
-  return { accept, snapshot, disconnect, boundary, gap, get stopped() { return stopped },
-    get revision() { return rows.length + gaps.size + Number(stopped) } }
+  function page(id, page) {
+    if (!expanded || stopped || gaps.size || published !== revision || !index(id) || !id) return
+    return store.page(id, page)
+  }
+  return { accept, snapshot, disconnect, boundary, gap, page, get stopped() { return stopped },
+    get revision() { return (expanded ? revision : rows.length + gaps.size) + Number(stopped) } }
 }

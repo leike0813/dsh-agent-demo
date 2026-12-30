@@ -4,9 +4,9 @@
 
 2026-12-30，`show-verified-request-additions` 本地开发与验收完成，基线 `7dab576`。中途打开示教并授权后，首个可信请求只列组成。继续提问，即使旧消息不能全部关联，教师也可以从「请求组成」展开「局部对照」，逐条查看已确认新增的内容，点编号回到对应交接，或查看上次组装。没有可靠证据就不显示新增数。
 
-- [请求观察](../../../probe/context.mjs)只对照同一授权内紧邻的可信组装。消息须在上次组装后产生、本次实际带入，而且同一对象上次未出现。只为前次保留对象弱集合，不按相同文字猜测。完整对照仍走原逻辑。
-- [授权桥](../../../probe/bridge.mjs)与[安全视图](../../../probe/teaching.mjs)只在已选组成、声明支持时传递对照请求和新增项编号。[右栏](../../../probe/client.js)校验引用，卡片和详情共用标记；是否可读正文仍取决于原授权。
-- [操作说明](../../../README.md)、[双栏走查](../../../docs/scenarios.md)和[能力矩阵](../../../docs/integration.md)已更新。过程对照[调查现状图](investigation.md)、[规格和状态图](specs/teaching-data-layer/spec.md)、[设计流程与时序](design.md)与[实施计划](implementation-plan.md)。调查中的旧行为仅作为对照，下面区分实跑与受控样本。
+- [请求观察](../../../../probe/context.mjs)只对照同一授权内紧邻的可信组装。消息须在上次组装后产生、本次实际带入，而且同一对象上次未出现。只为前次保留对象弱集合，不按相同文字猜测。完整对照仍走原逻辑。
+- [授权桥](../../../../probe/bridge.mjs)与[安全视图](../../../../probe/teaching.mjs)只在已选组成、声明支持时传递对照请求和新增项编号。[右栏](../../../../probe/client.js)校验引用，卡片和详情共用标记；是否可读正文仍取决于原授权。
+- [操作说明](../../../../README.md)、[双栏走查](../../../../docs/scenarios.md)和[能力矩阵](../../../../docs/integration.md)已更新。过程对照[调查现状图](investigation.md)、[规格和状态图](specs/teaching-data-layer/spec.md)、[设计流程与时序](design.md)与[实施计划](implementation-plan.md)。调查中的旧行为仅作为对照，下面区分实跑与受控样本。
 
 ## 验收结论
 
@@ -20,12 +20,12 @@
 
 | C-ID / Requirement / Scenario / IP-ID | 命令或操作 | 环境/版本/样本 | 实际结果与证据位置 | 未覆盖部分 |
 | --- | --- | --- | --- | --- |
-| C-01/02 / A / S-06/07/10–12 / IP-01 | `node --test test/context.test.mjs` | Windows x64，Node.js 24.15.0，单侧和双侧局部、完整请求、迟到关联、工具返回、中断 | 通过。[请求测试](../../../test/context.test.mjs)核对实际带入项、排除旧对象、恢复起点和完整差异。 | 离线构造，不证明真实模型调用。 |
-| C-02/03 / A / S-07/11–13 / IP-02 | `node --test --test-reporter=dot test/bridge.test.mjs test/teaching.test.mjs test/client.test.mjs` | 同版本，正文读取计数、能力声明、非法包和撤权 | 37 项通过。[授权](../../../test/bridge.test.mjs)只开组成正文读取 0 次；[投影](../../../test/teaching.test.mjs)无声明保持旧格式；[验包](../../../test/client.test.mjs)拒绝非相邻、重复、越界和两种差异并存。 | 未安装其他版本交叉运行。旧宿主拒绝未知声明依据白名单契约。 |
+| C-01/02 / A / S-06/07/10–12 / IP-01 | `node --test test/context.test.mjs` | Windows x64，Node.js 24.15.0，单侧和双侧局部、完整请求、迟到关联、工具返回、中断 | 通过。[请求测试](../../../../test/context.test.mjs)核对实际带入项、排除旧对象、恢复起点和完整差异。 | 离线构造，不证明真实模型调用。 |
+| C-02/03 / A / S-07/11–13 / IP-02 | `node --test --test-reporter=dot test/bridge.test.mjs test/teaching.test.mjs test/client.test.mjs` | 同版本，正文读取计数、能力声明、非法包和撤权 | 37 项通过。[授权](../../../../test/bridge.test.mjs)只开组成正文读取 0 次；[投影](../../../../test/teaching.test.mjs)无声明保持旧格式；[验包](../../../../test/client.test.mjs)拒绝非相邻、重复、越界和两种差异并存。 | 未安装其他版本交叉运行。旧宿主拒绝未知声明依据白名单契约。 |
 | C-01/03 / A / S-06/10/11/13 / IP-03 | `node --check probe/client.js`、`node --test test/client.test.mjs` | 客户端纯逻辑，固定、撤回、迟到响应 | 语法及 13 项通过。仅命中项标新，固定按当时记录取证，撤回后不保留旧摘录。 | 画面另见实机检查。 |
-| C-01–03 / A / S-06/07/10–13 / IP-04 | `node examples/verify-host.mjs` | DSH Desktop 0.4.0-rc.1，本地插件 0.2.0，真实 Agent 循环，内存适配器 | [隔离脚本](../../../examples/verify-host.mjs)通过。旧环境对象重开后只见未关联；首轮两份获准问答摘录，次请求引用前问、上答、新问，仅后两项标新。重试断开。关闭、开启、观察故障三组各 8 次适配器调用，输入、响应帧和结束结果一致。两个临时目录均已清除。 | 注册 RPC 使用身份和传输替身，未调用外部模型。 |
-| C-03 / A / S-13 / IP-04 | `node --check examples/verify-browser.mjs`、`node examples/verify-browser.mjs` | 同版宿主、临时回环服务、专用 Chrome 登录 | [走查脚本](../../../examples/verify-browser.mjs)语法和无参检查通过：双入口、第二页争用与释放、折叠重开、重新授权、放大还原、三档宽度及断线重连。已清理。 | 无参不发送模型消息。 |
-| C-01/03 / A / S-10/13 / IP-04/05 | `node examples/verify-browser.mjs --live-resume --screenshots` | 专用 Chrome，获准路由 `opendesign/deepseek-v4.1-flash-eco`，一次走查、三次原生发送，虚构算术题 | 通过。下列五图及[实测记录](../../../docs/integration.md)对应同一会话。对照前次组装、按编号定位回答、返回最新、停止清空均成功。确认端口关闭、临时目录清除。 | 未发工具题。示教区截图不能证明远端收件、模型使用或整窗安全。 |
+| C-01–03 / A / S-06/07/10–13 / IP-04 | `node examples/verify-host.mjs` | DSH Desktop 0.4.0-rc.1，本地插件 0.2.0，真实 Agent 循环，内存适配器 | [隔离脚本](../../../../examples/verify-host.mjs)通过。旧环境对象重开后只见未关联；首轮两份获准问答摘录，次请求引用前问、上答、新问，仅后两项标新。重试断开。关闭、开启、观察故障三组各 8 次适配器调用，输入、响应帧和结束结果一致。两个临时目录均已清除。 | 注册 RPC 使用身份和传输替身，未调用外部模型。 |
+| C-03 / A / S-13 / IP-04 | `node --check examples/verify-browser.mjs`、`node examples/verify-browser.mjs` | 同版宿主、临时回环服务、专用 Chrome 登录 | [走查脚本](../../../../examples/verify-browser.mjs)语法和无参检查通过：双入口、第二页争用与释放、折叠重开、重新授权、放大还原、三档宽度及断线重连。已清理。 | 无参不发送模型消息。 |
+| C-01/03 / A / S-10/13 / IP-04/05 | `node examples/verify-browser.mjs --live-resume --screenshots` | 专用 Chrome，获准路由 `opendesign/deepseek-v4.1-flash-eco`，一次走查、三次原生发送，虚构算术题 | 通过。下列五图及[实测记录](../../../../docs/integration.md)对应同一会话。对照前次组装、按编号定位回答、返回最新、停止清空均成功。确认端口关闭、临时目录清除。 | 未发工具题。示教区截图不能证明远端收件、模型使用或整窗安全。 |
 | C-01–03 / A / 全部六个场景 / IP-05 | `node --test --test-reporter=spec`、`git diff --check`、`openspec validate show-verified-request-additions --strict --no-interactive` | 同一工作区，含复核后的跨轮回归 | 64/64 通过，无跳过。差异检查与本变更严格校验通过；Git 提示工作副本换行转换。另用 `git status --short`、`git ls-files --others --exclude-standard` 核对未跟踪项。 | 不代表全库旧规格已通过。 |
 
 ### 右栏实机取证
@@ -46,6 +46,6 @@
 
 ## 未完成事项与下一步
 
-[任务清单](tasks.md)内无待补的必要验证。当前成果仅在工作区，未提交或归档，未安装到日常配置，未推送或发布。再次真实发送或留图须重新确认授权。
+[任务清单](tasks.md)内无待补的必要验证。实现和验收材料已在归档前提交至本地 `2e10b4d`，未安装到日常配置，未推送或发布。再次真实发送或留图须重新确认授权。
 
 真实登录场景仅验证本次问答样本，工具局部新增的正反例限离线。未覆盖所有题长、首次上手、整窗 R6 或教师现场投影。此前原生审批和历史未纳入的实机缺口仍按原记录保留。需要课堂投影时应先私下检查整窗，不能仅凭右栏截图决定共享。

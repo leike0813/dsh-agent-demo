@@ -1,6 +1,69 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { context, tap } from '../probe/context.mjs'
+import { library } from '../probe/window.mjs'
+
+test('单次主请求保持顺序、长正文和定义；辅助流不占边界，回复后才报告同口径用量', () => {
+  const session = { id: 'd' }, agent = { session }, store = library(), ledger = context(session, assert.fail, store)
+  const model = '课堂模型', provider = 'PRIVATE-route'
+  const message = (role, kind, text) => ({ role, source: { kind }, content: [{ type: 'text', text }] })
+  const system = message('system', 'system-prompt', `Head${' a'.repeat(7200)}Tail`)
+  const developer = message('developer', 'developer', '压强用 MPa 表示')
+  const environment = { role: 'user', source: { kind: 'runtime-context' }, get content() { assert.fail() } }
+  const old = message('user', 'user-rpc', '相同问题'), prompt = message('user', 'user-rpc', '相同问题')
+  const answer = message('assistant', 'model', '32.6 MPa')
+  const definition = { name: 'measure', description: 'Version one', parameters: { type: 'object',
+    properties: { points: { type: 'array', items: { type: 'number', maximum: 7 } } }, required: ['points'] } }
+  let seq = 0
+  const emit = (type, data) => ledger.event({ type, data, seq: seq++ })
+  function assemble(step, messages, overrides = {}) {
+    const position = { turn: 1, step, signal: new AbortController().signal }
+    emit('step/start', position)
+    if (step === 1) {
+      emit('system/message', { message: system })
+      emit('developer/message', { message: developer })
+      emit('user/message', environment)
+      emit('user/message', prompt)
+    }
+    ledger.prepare({ ...position, agent })
+    const envelope = { sessionId: session.id, signal: position.signal, model, provider }
+    const send = opts => ledger.capture(opts, () => true, () => session)
+    assert.equal(send({ ...envelope, purpose: 'compaction', get messages() { assert.fail() } }), false)
+    const options = { ...envelope, messages, tools: [definition], ...overrides }
+    assert.equal(send(options), true)
+    assert.equal(send(options), false)
+    return ledger.snapshot().at(-1)
+  }
+  emit('turn/start', { turn: 1 })
+  emit('request/context', { model, provider, contextWindow: 8192 })
+  const first = assemble(1, [system, developer, environment, prompt])
+  assert.deepEqual(first.parts.map(p => p.source), ['系统指令', '开发指令', '运行上下文', '当前提问', '工具定义'])
+  const [s, d, env, user, tool] = first.parts
+  assert.ok(s.body.pages > 2)
+  assert.match(store.page(s.body.id).text, /^Head/)
+  assert.match(store.page(s.body.id, s.body.pages - 1).text, /Tail$/)
+  assert.equal(store.page(d.body.id).text, '压强用 MPa 表示')
+  assert.equal(env.body, undefined)
+  assert.equal(first.contextWindow, 8192)
+  assert.equal(first.model, model)
+  assert.equal(first.inputTokens, undefined)
+  const usageSeq = seq
+  emit('assistant/message', { turn: 1, step: 1, message: answer, usage: { inputTokens: 14, cacheReadTokens: 9, cacheWriteTokens: 2 } })
+  assert.equal(first.inputTokens, undefined)
+  assert.equal(ledger.snapshot()[0].inputTokens, 25)
+  assert.equal(ledger.snapshot()[0].usageSeq, usageSeq)
+  definition.parameters.properties.points.items.maximum = 21
+  const second = assemble(2, [system, developer, environment, prompt, answer])
+  assert.equal(second.parts[4].role, 'assistant')
+  assert.deepEqual(second.delta.changed, [tool.id])
+  assert.equal(JSON.parse(store.page(tool.body.id).text).parameters.properties.points.items.maximum, 7)
+  const third = assemble(3, [old, prompt], { provider: 'different' })
+  assert.equal(third.contextWindow, undefined)
+  assert.equal(third.parts[0].body.id, user.body.id)
+  assert.equal(third.parts[0].seq, undefined)
+  assert.equal(third.verified, undefined)
+  assert.doesNotMatch(JSON.stringify(ledger.snapshot()), /PRIVATE|Head|Tail|相同问题/)
+})
 
 test('每次至多 128 项，每个授权至多 32 次请求；超限不保留半份请求', () => {
   const session = { id: 's' }, agent = { session }, signal = new AbortController().signal

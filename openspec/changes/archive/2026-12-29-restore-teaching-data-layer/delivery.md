@@ -18,7 +18,7 @@
 
 ## 实际验证
 
-Windows x64，Node.js 24.15.0，DSH Desktop 0.4.0-rc.1。[旧版登录记录](../../connect-current-conversation/delivery.md#实际验证)只说明事件曾经接通。详细分层见[接入能力矩阵](../../../../docs/integration.md#真实循环与请求归属--desktop-040-rc1)。
+Windows x64，Node.js 24.15.0，DSH Desktop 0.4.0-rc.1。[旧版登录记录](../2026-12-30-connect-current-conversation/delivery.md#实际验证)只说明事件曾经接通。详细分层见[接入能力矩阵](../../../../docs/integration.md#真实循环与请求归属--desktop-040-rc1)。
 
 ### 右栏截图验收（最新）
 

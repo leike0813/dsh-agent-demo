@@ -1,11 +1,174 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { observe } from '../probe/observe.mjs'
+import { teaching } from '../probe/teaching.mjs'
 import { createHash } from 'node:crypto'
 import { lines, text, event, call, result, end } from '../examples/events.mjs'
 
 const session = { id: 'PRIVATE-session', seq: 0 }
 const trap = () => { throw Error('PRIVATE') }
+const grant = { version: 2, context: true, dialogue: true, verifiedAdditions: true, materials: new Map() }
+
+test('单轮并行工具跨越回看窗口，滑出的配对不连线，也不撤回本次请求', () => {
+  const scope = observe(session, 'control', true, grant)
+  let seq = 0
+  const add = item => scope.accept(session, { ...item, seq: seq++ })
+  add(event(0, 'turn/start')); add(event(0, 'step/start'))
+  const results = []
+  for (let i = 0; i < 70; i++) add(call(0, `op${i}`))
+  for (let i = 69; i >= 0; i--) {
+    const returned = result(0, `op${i}`)
+    results.push(returned.data.message)
+    add(returned)
+  }
+  add(event(0, 'step/end')); add(event(0, 'step/start', { step: 2 }))
+  const signal = new AbortController().signal
+  scope.boundary.prepare({ agent: { session }, turn: 1, step: 2, signal })
+  scope.boundary.capture({ sessionId: session.id, messages: results, signal }, () => true, () => session)
+  const view = teaching(scope.snapshot(), grant)
+  assert.deepEqual(view.gaps, [])
+  assert.equal(view.windowed, true)
+  assert.equal(view.requests.at(-1).coverage, '局部')
+  assert.ok(view.requests.at(-1).parts.some(part => part.source === '工具返回'))
+  assert.ok(view.requests.at(-1).parts.some(part => part.source === '未关联'))
+  const records = new Map(view.records.map(r => [r.seq, r]))
+  for (const part of view.requests.at(-1).parts) {
+    assert.equal(part.body, undefined)
+    if (part.seq === undefined) assert.equal(part.source, '未关联')
+    else assert.equal(records.get(records.get(part.seq).requestSeq).kind, 'tool_request')
+  }
+})
+
+test('压缩事件重复通知不重复入列，真实裁剪与失败均不改写成摘要或提问', () => {
+  const scope = observe(session, 'control', true, grant)
+  const lifecycle = { compactionId: 'PRIVATE-id', turn: null }
+  for (const item of [event(0, 'compaction/start', lifecycle), event(1, 'compaction/end', { ...lifecycle, error: 'PRIVATE' }),
+    event(2, 'compaction/prune'), event(3, 'compaction/start', { ...lifecycle, compactionId: 'second' })]) {
+    scope.accept(session, item)
+    const revision = scope.revision
+    scope.accept(session, item)
+    assert.equal(scope.revision, revision)
+  }
+  const view = teaching(scope.snapshot(), grant)
+  assert.deepEqual(view.records.map(r => r.compact), [1, 1, 2, 3])
+  assert.equal(view.records[1].failed, true)
+  assert.equal(view.records[2].kind, 'compaction_prune')
+  assert.doesNotMatch(JSON.stringify(view), /PRIVATE|prompt_received|compaction_replaced|compaction_summary/)
+})
+
+test('工具裁剪的同标识替换不是第二次返回，不得把原材料正文带入裁剪版本', () => {
+  const hash = createHash('sha256').update('温度 32.6 ℃').digest('hex')
+  const materials = new Map([['sample.txt', { alias: '实验记录', lines: new Map([[1, hash]]) }]])
+  const content = { ...grant, materials }, scope = observe(session, 'control', true, content)
+  const output = result(3, 'a', false, '1: 温度 32.6 ℃')
+  const clipped = result(5, 'a', false, '已裁剪')
+  clipped.surfaceOp = { op: 'replace', startSeq: 3, endSeq: 3 }
+  clipped.sourceEventSeqs = [3]
+  Object.defineProperty(clipped.data.message, 'content', { get: () => assert.fail('不读取未获准的裁剪版本') })
+  for (const row of [event(0, 'turn/start'), event(1, 'step/start'), call(2, 'a', { file_path: 'sample.txt' }), output,
+    event(4, 'compaction/prune', { shadowedRange: { start: 3, end: 3 }, shadowedSeqs: [3] }), clipped,
+    event(6, 'step/end'), event(7, 'step/start', { step: 2 })]) scope.accept(session, row)
+  const signal = new AbortController().signal
+  scope.boundary.prepare({ agent: { session }, signal, turn: 1, step: 2 })
+  scope.boundary.capture({ sessionId: session.id, signal, messages: [clipped.data.message] }, () => true, () => session)
+  const view = teaching(scope.snapshot(), content)
+  assert.deepEqual(view.gaps, [])
+  assert.equal(view.records.filter(row => row.kind === 'tool_result_success').length, 1)
+  assert.equal(scope.page(view.records.find(row => row.seq === 3).body.id).text, '1: 温度 32.6 ℃')
+  assert.deepEqual(view.requests[0].parts, [{ role: 'tool', source: '未关联' }])
+})
+
+test('连续超过旧事件、工具、记录与请求上限后，滑窗仍能阅读，过期编号不能串页', () => {
+  const scope = observe(session, 'control', true, grant)
+  let seq = 0, first, turn = 0, previous = 0
+  function emit(type, data = {}) {
+    scope.accept(session, { seq: seq++, type, data: { ...data, turn, step: 1 } })
+  }
+  for (turn = 1; turn <= 48; turn++) {
+    emit('turn/start')
+    emit('step/start')
+    const q = prompt(`工程题 ${turn}`).data
+    scope.accept(session, { type: 'user/message', data: q, seq: seq++ })
+    const signal = new AbortController().signal
+    scope.boundary.prepare({ agent: { session }, turn, step: 1, signal })
+    const messages = Array.from({ length: turn === 37 ? 513 : 132 }, () => ({ role: 'user', source: { kind: 'runtime-context' } }))
+    messages.push(q)
+    assert.equal(scope.boundary.capture({ sessionId: session.id, messages, signal }, () => true, () => session), true)
+    emit('tool/call', call(0, 'check').data)
+    const returned = result(0, 'check').data
+    Object.defineProperty(returned.message, 'content', { get: () => assert.fail('未授权的结果') })
+    emit('tool/result', returned)
+    emit('step/end')
+    emit('turn/end', { reason: { kind: 'completed' } })
+    const view = teaching(scope.snapshot(), grant)
+    assert.equal(view.stopped, false)
+    assert.deepEqual(view.gaps, [])
+    assert.ok(scope.revision > previous)
+    previous = scope.revision
+    assert.ok(view.records.length <= 128 && view.requests.length <= 32)
+    assert.equal(view.requests[0].delta ?? view.requests[0].verified, undefined)
+    const latest = view.requests.at(-1)
+    assert.equal(latest.id, turn)
+    assert.equal(view.records.at(-3).call, turn)
+    assert.equal(view.records.at(-3).body, undefined)
+    if (turn === 37) {
+      assert.equal(latest.coverage, '局部')
+      assert.equal(latest.parts.length, 0)
+      continue
+    }
+    if (turn === 38) assert.equal(latest.delta ?? latest.verified, undefined)
+    assert.equal(latest.parts.length, 133)
+    const body = latest.parts.at(-1).body
+    assert.equal(scope.page(body.id).text, `工程题 ${turn}`)
+    assert.equal(scope.page(body.id, body.pages), undefined)
+    if (turn === 1) first = body.id
+    if (turn === 48) {
+      assert.equal(view.windowed, true)
+      assert.equal(scope.page(first), undefined)
+      assert.equal(view.latestSeq, seq - 1)
+      scope.disconnect()
+      assert.equal(scope.page(body.id), undefined)
+    }
+  }
+})
+
+test('获准工具正文只随确实纳入的同一对象出现，冲突立即撤回，下一轮不跨缺口对照', () => {
+  const hash = createHash('sha256').update('测量 32.6 MPa').digest('hex')
+  const materials = new Map([['sample.txt', { alias: '测试记录', lines: new Map([[1, hash]]) }]])
+  const content = { ...grant, materials }, scope = observe(session, 'control', true, content)
+  let seq = 0
+  const add = item => scope.accept(session, { ...item, seq: seq++ })
+  const view = () => teaching(scope.snapshot(), content)
+  function request(turn, step, messages) {
+    const signal = new AbortController().signal
+    add(event(0, 'step/start', { turn, step }))
+    scope.boundary.prepare({ agent: { session }, signal, turn, step })
+    scope.boundary.capture({ sessionId: session.id, signal, messages }, () => true, () => session)
+    return view().requests.at(-1)
+  }
+  add(event(0, 'turn/start'))
+  const first = request(1, 1, [])
+  add(call(0, 'a', { file_path: 'sample.txt' }))
+  const output = result(0, 'a', false, '1: 测量 32.6 MPa\n2: PRIVATE')
+  add(output)
+  const pageId = view().records.at(-1).body.id
+  assert.equal(scope.page(pageId).text, '1: 测量 32.6 MPa')
+  assert.deepEqual(first.parts, [])
+  const unlinked = { ...output.data.message, get content() { assert.fail() } }
+  const second = request(1, 2, [unlinked, output.data.message])
+  assert.equal(second.parts[0].body, undefined)
+  assert.equal(second.parts[1].body.id, pageId)
+  assert.deepEqual(second.verified.added, [second.parts[1].id])
+  add(result(0, 'a'))
+  assert.ok(view().gaps.length)
+  assert.equal(scope.page(pageId), undefined)
+  assert.deepEqual(view().requests, [])
+  add(event(0, 'turn/start', { turn: 2 }))
+  const recovered = request(2, 1, [])
+  assert.equal(recovered.id, 3)
+  assert.equal(recovered.delta ?? recovered.verified, undefined)
+  assert.deepEqual(view().gaps, [])
+})
 const prompt = text => event(0, 'user/message', { role: 'user', source: { kind: 'user-rpc' }, content: [{ type: 'text', text }] })
 const answer = (seq, text) => event(seq, 'assistant/message', { message: { role: 'assistant', source: { kind: 'model' },
   content: [{ type: 'reasoning', get text() { return trap() } }, { type: 'text', text }] } })

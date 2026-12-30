@@ -7,7 +7,8 @@ import { observe } from '../probe/observe.mjs'
 import { teaching } from '../probe/teaching.mjs'
 
 // Run the classic script's non-browser branch. No React, layout or DOM substitute.
-const { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, partChanges } = runInNewContext(
+const { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, navigate, playback, partChanges,
+  checkPage, through, compressionAt, readingAt } = runInNewContext(
   await readFile(new URL('../probe/client.js', import.meta.url), 'utf8'),
   { AbortController, AbortSignal, setTimeout, clearTimeout, crypto, TextEncoder })
 
@@ -84,6 +85,10 @@ test('相同事件数换题后默认角色摘录变化；固定到应用请求�
     const records = timeline(view), current = focus(records)
     assert.equal(current.prompt.text, question)
     assert.equal(current.answer.text, reply)
+    const { reading } = navigate({}, { type: 'read', seq: current.prompt.seq, turn: current.turn, at: current.assembled.seq }, records)
+    assert.equal(readingAt(reading, current, records), current.prompt)
+    const later = [...records, { kind: 'assembled', seq: 'R2', turn: 1, request: { id: 2 } }]
+    assert.equal(readingAt(reading, focus(later), later), later.at(-1))
     const fixed = pin(records, current.assembled.seq)
     const past = records.slice(0, position({ records }, fixed).index + 1)
     assert.equal(focus(past).answer, undefined)
@@ -94,7 +99,126 @@ test('相同事件数换题后默认角色摘录变化；固定到应用请求�
     assert.equal(pinned.turn, 2)
     assert.deepEqual([...pinned.latest], [next])
     assert.equal(pinned.answer, undefined)
-    assert.equal(pinned.assembled, undefined)
+    assert.equal(pinned.assembled, current.assembled)
+  }
+})
+
+test('三轮阅读与收起不固定；回放只显示该次输入之前的内容', () => {
+  const records = []
+  let state = { fixed: null, reading: null }
+  const go = (type, seq) => { state = navigate(state, { type, seq }, records) }
+  const frame = () => focus(records.slice(0, position({ records }, state.fixed).index + 1))
+  for (let turn = 1; turn <= 3; turn++) {
+    records.push({ seq: turn * 3, turn, kind: 'turn_started' }, { seq: turn * 3 + 1, turn, kind: 'prompt_received' })
+    assert.equal(frame().assembled?.request.id, turn === 1 ? undefined : turn - 1)
+    records.push({ seq: `R${turn}`, turn, kind: 'assembled', request: { id: turn } })
+    go('read', `R${turn}`)
+    assert.ok(state.reading.context)
+    records.push({ seq: turn * 3 + 2, turn, kind: 'model_reply' })
+    assert.equal(frame().answer.turn, turn)
+    go('read', turn * 3 + 1); go('toggle')
+    assert.equal(state.fixed, null)
+    assert.equal(state.reading, null)
+  }
+  go('seek', 'R2'); go('toggle')
+  assert.equal(frame().assembled.request.id, 2)
+  assert.equal(frame().answer, undefined)
+  go('live')
+  assert.equal(frame().answer.turn, 3)
+  assert.ok(state.reading.context)
+})
+
+test('播放按实际停留逐步前进，刷新不重置，追赶与撤回不重播旧内容', () => {
+  const records = ['tool_request', 'tool_result_success', 'assembled'].map((kind, i) => ({ kind, seq: i === 2 ? 'R2' : i }))
+  let cursor = playback(records, null, 100)
+  assert.equal(cursor.seq, 0)
+  assert.ok(cursor.until > 100)
+  assert.equal(playback(structuredClone(records), cursor, cursor.until - 1), cursor)
+  const caughtUp = playback(records, cursor, 101, true)
+  assert.equal(caughtUp.seq, 'R2')
+  assert.equal(playback(records, caughtUp, 102, true), caughtUp)
+  const after = playback(records, cursor, cursor.until)
+  assert.equal(after.seq, 1)
+  assert.ok(after.until > cursor.until)
+  assert.equal(playback(records, after, after.until).seq, 'R2')
+  assert.equal(playback(records.slice(2), after, cursor.until + 1).seq, 'R2')
+  assert.equal(playback([], after, 200), null)
+  assert.equal(playback(records.slice(0, 1), cursor, 6000), cursor)
+  cursor = playback(records, cursor, 6100)
+  assert.equal(cursor.seq, 1)
+  assert.ok(cursor.until > 6100)
+})
+
+const rich = { version: 2, dialogue: true, context: true, verifiedAdditions: true, materials: [] }
+test('滚动 40 轮校验实际输入，旧位置不代选，历史定义不跟随配置，正文不互串', async () => {
+  const session = { id: 'rolling', seq: 0 }, content = { ...rich, materials: new Map() }
+  const scope = observe(session, 'control', true, content)
+  let seq = 0, fixed
+  const definition = { name: 'measure', description: '参考值 32.6 MPa', parameters: { type: 'object' } }
+  for (let turn = 1; turn <= 40; turn++) {
+    const signal = new AbortController().signal
+    const step = 1, emit = (type, data = {}) => scope.accept(session, { seq: seq++, type, data: { turn, step, ...data } })
+    emit('turn/start'); emit('step/start')
+    const message = { role: 'user', source: { kind: 'user-rpc' }, content: [{ type: 'text', text: `第 ${turn} 轮` }] }
+    scope.accept(session, { seq: seq++, type: 'user/message', data: message })
+    scope.boundary.prepare({ agent: { session }, turn, step, signal })
+    scope.boundary.capture({ sessionId: session.id, messages: [message], tools: [definition], signal }, () => true, () => session)
+    emit('step/end'); emit('turn/end', { reason: { kind: 'completed' } })
+    const view = teaching(scope.snapshot(), content)
+    await validate(view, rich)
+    const records = timeline(view)
+    if (turn === 1) fixed = pin(records, 'R1')
+    if (turn === 40) {
+      assert.ok(view.windowed)
+      assert.equal(position({ records }, fixed).row, undefined)
+      const body = focus(records).assembled.request.parts.at(-1).body
+      definition.description = '替换后的配置'
+      const page = scope.page(body.id, 0)
+      assert.equal(JSON.parse(checkPage(body, 0, page)).description, '参考值 32.6 MPa')
+      for (const bad of [{ raw: 'PRIVATE' }, { page: 1 }, { pages: 2 }, { masked: true }, { text: 'x'.repeat(4097) }]) {
+        assert.throws(() => checkPage(body, 0, { ...page, ...bad }))
+      }
+      await assert.rejects(validate(view, { ...rich, version: 1 }))
+      await assert.rejects(validate(view, { ...rich, dialogue: false }))
+    }
+  }
+})
+
+test('压缩按实际替换与调用位置对照：不提前显示用量、后续输入，不混同用户提问', async () => {
+  const { view } = update()
+  const body = { id: 7, pages: 1, masked: false, truncated: false }
+  const part = { role: 'user', source: '当前提问', seq: 0, id: 1, body }
+  const first = { id: 10, after: 0, turn: 1, step: 1, coverage: '完整', parts: [part], inputTokens: 17, usageSeq: 1 }
+  const checkpoint = { id: 2, seq: 4, role: 'user', source: '压缩摘要', compact: 1, body: { ...body, id: 8, quoted: true } }
+  const second = { id: 11, after: 6, turn: 2, step: 1, coverage: '完整', parts: [checkpoint, { ...part, id: 3, seq: 6 }] }
+  Object.assign(view, { version: 2, windowed: true, fragments: [], requests: [first, second], latestSeq: 6 })
+  function add(kind, fields) { view.records.push({ seq: view.records.length, ms: 1, kind, visibility: '隐藏', ...fields }) }
+  add('model_reply', { turn: 1, step: 1 }); add('compaction_start', { compact: 1 })
+  add('compaction_summary', { compact: 1, auxiliary: true })
+  add('compaction_replaced', { compact: 1, shadowed: [0, 1], omitted: [1], before: 10, body: checkpoint.body,
+    originals: [{ seq: 0, role: 'user', body }] })
+  add('compaction_end', { compact: 1 }); add('prompt_received', { turn: 2 })
+  await validate(view, rich)
+  const records = timeline(view), at = seq => through(records, records.findIndex(item => item.seq === seq))
+  assert.equal(focus(at('R10')).assembled.request.inputTokens, undefined)
+  assert.equal(focus(at(1)).assembled.request.inputTokens, 17)
+  assert.equal(compressionAt(at(3), 1).replaced, undefined)
+  const waiting = compressionAt(at(4), 1)
+  assert.equal(waiting.before.id, 10)
+  assert.equal(waiting.after, undefined)
+  assert.equal(focus(at(4)).prompt.seq, 0)
+  assert.equal(waiting.replaced.originals[0].body.id, 7)
+  const actual = compressionAt(records, 1)
+  assert.equal(actual.after.id, 11)
+  assert.equal(actual.changes.get(2), '压缩摘要')
+  assert.equal(actual.changes.get(3), '另行新增')
+  assert.equal(compressionAt([...at(4), { ...waiting.replaced, compact: 2 }, ...records.slice(-1)], 1).superseded, true)
+  for (const change of [v => v.records[4].omitted.push(3), v => v.records[4].before = 11,
+    v => v.requests[1].parts[0].compact++, v => v.requests[0].usageSeq = 4,
+    v => v.requests[0].parts[0].body.private = true, v => v.requests[0].parts[0].source = '运行上下文',
+    v => v.requests[1].delta = { from: 10, added: [2, 3], kept: [], removed: [1], changed: [], omitted: [] }]) {
+    const wrong = structuredClone(view); change(wrong)
+    await assert.rejects(validate(wrong, rich))
   }
 })
 

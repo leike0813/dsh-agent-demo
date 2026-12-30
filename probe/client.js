@@ -64,8 +64,50 @@
     }
     return [...allow.values()]
   }
+  const positive = n => index(n) && n > 0
+  const label = text => typeof text === 'string' && text.length > 0 && text.length <= 128 && !/[\x00-\x1f\x7f]/.test(text)
+  const compactFields = new Map([
+    ['compaction_start', []], ['compaction_summary', ['auxiliary']], ['compaction_end', ['failed']],
+    ['compaction_prune', []], ['compaction_replaced', ['before', 'shadowed', 'omitted', 'cut', 'originals', 'body', 'quoted']]
+  ])
+  function checkBody(body) {
+    if (!only(body, 'id', 'pages', 'masked', 'truncated', 'quoted') || !positive(body.id) ||
+        !positive(body.pages) || body.pages > 33 || typeof body.masked !== 'boolean' ||
+        typeof body.truncated !== 'boolean' || body.quoted !== undefined && body.quoted !== true) throw Error()
+  }
+  function checkPage(body, page, value) {
+    checkBody(body)
+    if (!index(page) || page >= body.pages || !only(value, 'page', 'pages', 'masked', 'truncated', 'text') ||
+        value.page !== page || value.pages !== body.pages || value.masked !== body.masked || value.truncated !== body.truncated ||
+        typeof value.text !== 'string' || value.text.length > 4096) throw Error()
+    return value.text
+  }
+  function checkCompact(row) {
+    if (!only(row, 'kind', 'seq', 'ms', 'turn', 'visibility', 'compact', ...compactFields.get(row.kind)) ||
+        !positive(row.compact) || [row.auxiliary, row.failed, row.cut, row.quoted].some(v => v !== undefined && v !== true)) throw Error()
+    if (row.kind !== 'compaction_replaced') return
+    if (row.before !== undefined && !positive(row.before)) throw Error()
+    for (const list of [row.shadowed, row.omitted]) {
+      if (!Array.isArray(list) || list.length > 512 || new Set(list).size !== list.length ||
+          list.some(seq => !index(seq) || seq >= row.seq)) throw Error()
+    }
+    if (!row.shadowed.length || row.omitted.some(seq => !row.shadowed.includes(seq))) throw Error()
+    if (row.originals !== undefined) {
+      if (!Array.isArray(row.originals) || row.originals.length > 512 || new Set(row.originals.map(r => r.seq)).size !== row.originals.length) throw Error()
+      for (const item of row.originals) {
+        if (!only(item, 'seq', 'role', 'body') || !row.shadowed.includes(item.seq) ||
+            !['user', 'assistant', 'system', 'developer', 'tool'].includes(item.role)) throw Error()
+        if (item.body !== undefined) {
+          if (item.role === 'tool') throw Error()
+          checkBody(item.body)
+        }
+      }
+    }
+  }
   function validateContent(view, content) {
-    if (view.version !== 1 || content.version !== 1 || !Array.isArray(view.fragments) || view.fragments.length > 128 ||
+    const rich = content.version === 2
+    if (view.version !== content.version || (rich ? typeof view.windowed !== 'boolean' || !content.context || !content.dialogue ||
+        content.verifiedAdditions !== true : content.version !== 1) || !Array.isArray(view.fragments) || view.fragments.length > 128 ||
         !Array.isArray(view.requests) || view.requests.length > (content.context ? 32 : 0) ||
         (view.stopped || view.gaps.length) && (view.fragments.length || view.requests.length)) throw Error()
     const records = new Map(view.records.map(r => [r.seq, r]))
@@ -84,6 +126,9 @@
       fragments.set(f.id, f)
     }
     for (const r of view.records) {
+      if ((view.stopped || view.gaps.length) && (r.body || r.name || r.originals || r.before)) throw Error()
+      if (r.before && view.requests.findLast(item => item.after < r.seq)?.id !== r.before) throw Error()
+      if (r.kind === 'tool_result_success' && r.body && !records.get(r.requestSeq)?.read) throw Error()
       if (r.read !== undefined && (view.gaps.length || view.stopped || r.kind !== 'tool_request' || !only(r.read, 'alias', 'offset', 'limit') ||
           !allowed.has(r.read.alias) || !aliasPattern.test(r.read.alias) || [r.read.offset, r.read.limit].some(n =>
             n !== undefined && (!index(n) || !n || n > 999999)))) throw Error()
@@ -91,40 +136,65 @@
       if (r.added && fragments.get(r.seq)?.source !== '材料') throw Error()
       if (r.error && !records.get(r.requestSeq)?.read) throw Error()
     }
-    let previous, ids = new Set()
+    let previous, ids = new Set(), total = 0
     for (const [i, request] of view.requests.entries()) {
       const { id, turn, step, after, coverage, parts, delta, verified } = request
-      if (!only(request, 'id', 'turn', 'step', 'after', 'coverage', 'parts', 'delta', 'verified') || id !== i + 1 ||
+      if (!only(request, 'id', 'turn', 'step', 'after', 'coverage', 'parts', 'delta', 'verified',
+          ...rich ? ['model', 'inputTokens', 'usageSeq', 'contextWindow'] : []) ||
+          (rich ? !positive(id) || id <= (previous?.id ?? 0) : id !== i + 1) ||
           !index(turn) || !index(step) || !records.has(after) || after < previous?.after || !['完整', '局部'].includes(coverage) ||
-          !Array.isArray(parts) || parts.length > 128) throw Error()
+          !Array.isArray(parts) || parts.length > (rich ? 512 : 128)) throw Error()
+      total += parts.length
+      if (rich) {
+        const { model, contextWindow, inputTokens, usageSeq } = request
+        const usage = records.get(usageSeq)
+        if (total > 2048 || model !== undefined && !label(model) || contextWindow !== undefined && !positive(contextWindow) ||
+            (usageSeq !== undefined || inputTokens !== undefined) && (!index(inputTokens) || !index(usageSeq) || usageSeq <= after ||
+              usage?.kind !== 'model_reply' || usage.turn !== turn || usage.step !== step) ||
+            (delta || verified) && view.records.some(r => r.seq > previous?.after && r.seq <= after && compactFields.has(r.kind))) throw Error()
+      }
       const prior = ids
       ids = new Set()
       for (const p of parts) {
-        if (!only(p, 'role', 'source', 'seq', 'fragmentId', 'id', 'name', 'fields') ||
+        if (!only(p, 'role', 'source', 'seq', 'fragmentId', 'id', 'name', 'fields', ...rich ? ['body', 'compact'] : []) ||
             !['user', 'assistant', 'tool', 'system', 'developer', 'definition', 'unknown'].includes(p.role) ||
-            !['当前提问', '历史消息', '工具返回', '工具定义', '系统指令', '开发指令', '运行上下文', '未关联'].includes(p.source)) throw Error()
+            (p.compact !== undefined && p.source !== '压缩摘要')) throw Error()
+        if (p.body !== undefined) {
+          if (p.source === '运行上下文' || p.role === 'unknown' || records.get(p.seq)?.interrupted ||
+              p.role === 'tool' && records.get(p.seq)?.body?.id !== p.body?.id) throw Error()
+          checkBody(p.body)
+        }
         if (p.source === '未关联') {
-          if (coverage !== '局部' || !only(p, 'role', 'source')) throw Error()
+          if (coverage !== '局部' || !only(p, 'role', 'source', ...rich ? ['body'] : [])) throw Error()
           continue
         }
         if (!index(p.id) || !p.id || ids.has(p.id)) throw Error()
+        ids.add(p.id)
+        if (rich && p.source === '压缩摘要') {
+          const checkpoint = records.get(p.seq)
+          if (!only(p, 'role', 'source', 'seq', 'compact', 'id', 'body') || p.role !== 'user' || p.seq > after ||
+              checkpoint?.kind !== 'compaction_replaced' || p.compact !== checkpoint.compact) throw Error()
+          continue
+        }
         const permitted = { user: ['当前提问', '历史消息', '运行上下文'], assistant: ['历史消息'], tool: ['工具返回'],
           system: ['系统指令'], developer: ['开发指令'], definition: ['工具定义'] }
         if (!permitted[p.role]?.includes(p.source) || (['历史消息', '当前提问', '工具返回'].includes(p.source) !== index(p.seq))) throw Error()
-        ids.add(p.id)
         if (p.seq !== undefined) {
           const r = records.get(p.seq)
           if (!r || p.seq > after || r.fragmentId !== p.fragmentId || !(p.role === 'user' && r.kind === 'prompt_received' ||
               p.role === 'assistant' && r.kind === 'model_reply' || p.role === 'tool' && r.kind.startsWith('tool_result_'))) throw Error()
         } else if (p.fragmentId !== undefined) throw Error()
-        if ((p.name !== undefined || p.fields !== undefined) && (p.role !== 'definition' || p.name !== 'read' ||
+        if (rich && p.name !== undefined && p.fields === undefined) {
+          if (p.role !== 'definition' || !label(p.name)) throw Error()
+        } else if ((p.name !== undefined || p.fields !== undefined) && (p.role !== 'definition' || p.name !== 'read' ||
             !Array.isArray(p.fields) || p.fields.length > 3 || p.fields.some(k => !['file_path', 'offset', 'limit'].includes(k)))) throw Error()
       }
       if (verified !== undefined) {
         if (content.verifiedAdditions !== true || delta !== undefined || !previous || !only(verified, 'from', 'added') ||
             verified.from !== previous.id || coverage === '完整' && previous.coverage === '完整' ||
             !Array.isArray(verified.added) || !verified.added.length || verified.added.length > parts.length ||
-            [previous, request].some(r => r.coverage === '局部' && !r.parts.some(p => p.source === '未关联'))) throw Error()
+            [previous, request].some(r => r.coverage === '局部' && !r.parts.some(p => p.source === '未关联' ||
+              rich && (!p.body || p.body.masked || p.body.truncated)))) throw Error()
         // Only the host can rule out late association of a previously anonymous object.
         const seqs = new Set()
         let matched = 0
@@ -133,7 +203,7 @@
           if (seqs.has(p.seq)) throw Error()
           seqs.add(p.seq)
           if (p.id !== verified.added[matched]) continue
-          if (prior.has(p.id) || p.seq <= previous.after || records.get(p.seq).interrupted) throw Error()
+          if (prior.has(p.id) || p.seq <= previous.after || records.get(p.seq).interrupted || p.source === '压缩摘要') throw Error()
           matched++
         }
         if (matched !== verified.added.length) throw Error()
@@ -143,7 +213,7 @@
             coverage !== '完整' || delta.from !== previous.id) throw Error()
         const used = new Set()
         for (const key of ['kept', 'added', 'removed', 'changed', 'omitted']) {
-          if (!Array.isArray(delta[key]) || delta[key].length > 128) throw Error()
+          if (!Array.isArray(delta[key]) || delta[key].length > (rich ? 512 : 128)) throw Error()
           for (const ref of delta[key]) {
             if (key === 'omitted') {
               if (ref <= previous.after || ref > after || !records.get(ref)?.kind.startsWith('tool_result_') || parts.some(p => p.seq === ref)) throw Error()
@@ -160,21 +230,31 @@
   }
   async function validate(view, permission) {
     const content = permission && typeof permission === 'object' ? permission : null
+    const rich = content?.version === 2
     const allowApprovedLine = permission === true
     if (!only(view, 'source', 'records', 'gaps', 'stopped', 'latestSeq', 'coverage', 'requestInclusion',
-        ...content ? ['version', 'fragments', 'requests'] : []) || new TextEncoder().encode(JSON.stringify(view)).length > 131072) throw Error()
+        ...content ? ['version', 'fragments', 'requests'] : [], ...rich ? ['windowed'] : []) ||
+        new TextEncoder().encode(JSON.stringify(view)).length > (rich ? 2097152 : 131072)) throw Error()
     if (view?.source !== '实测' || typeof view.stopped !== 'boolean' || view.requestInclusion !== '未知' ||
         !Array.isArray(view.records) || view.records.length > 128 || !Array.isArray(view.gaps) || view.gaps.length > 4 ||
         view.gaps.some(g => !['容量已满', '观测中断', '调用冲突', '记录不完整'].includes(g)) ||
         view.coverage !== (view.gaps.length ? '有缺口' : '局部')) throw Error()
-    let previous = -1, line
+    let previous = -1, lastCall = 0, line
     const requests = new Map()
     for (const row of view.records) {
       const { seq, kind, turn, step, call, requestSeq, schedule, visibility, text } = row
       const success = kind === 'tool_result_success', failure = kind === 'tool_result_failure'
       const excerpt = content && index(row.fragmentId)
-      if (!kinds.has(kind) || Object.keys(row).some(key => !fields.has(key) && !(content && ['fragmentId', 'read'].includes(key))) || !index(seq) || seq <= previous ||
-          !index(row.ms) || (kind !== 'prompt_received' || turn !== undefined) && !index(turn) ||
+      const compact = rich && compactFields.has(kind)
+      if (compact) checkCompact(row)
+      else if (!kinds.has(kind) || Object.keys(row).some(key => !fields.has(key) && !(content && ['fragmentId', 'read'].includes(key)) &&
+          !(rich && ['name', 'body'].includes(key)))) throw Error()
+      if (row.name !== undefined && (kind !== 'tool_request' || !label(row.name))) throw Error()
+      if (row.body !== undefined) {
+        if (row.interrupted || !['prompt_received', 'model_reply', 'tool_request', 'tool_result_success', 'compaction_replaced'].includes(kind)) throw Error()
+        checkBody(row.body)
+      }
+      if (!index(seq) || seq <= previous || !index(row.ms) || ((!compact && kind !== 'prompt_received') || turn !== undefined) && !index(turn) ||
           (step !== undefined || ['step_started', 'next_step', 'step_ended', 'model_reply'].includes(kind)) && !index(step) ||
           [schedule, row.added, row.interrupted, row.missingPendingResult].some(v => v !== undefined && v !== true) ||
           (row.error !== undefined && (!failure || !schedule && !content || row.error !== '文件未找到')) ||
@@ -182,9 +262,10 @@
           (!content && visibility !== '隐藏' && !(success && schedule && ['截断', '局部'].includes(visibility)))) throw Error()
       previous = seq
       if (kind === 'tool_request' || success || failure) {
-        if (!index(step) || !index(call) || !call || call > 32) throw Error()
+        if (!index(step) || !positive(call) || !rich && call > 32) throw Error()
         if (kind === 'tool_request') {
-          if (requests.has(call) || requestSeq !== undefined) throw Error()
+          if (requests.has(call) || requestSeq !== undefined || rich && call <= lastCall) throw Error()
+          lastCall = call
           requests.set(call, row)
         } else {
           const request = requests.get(call)
@@ -208,76 +289,163 @@
     }
   }
 
-  // One ticket across all retained tabs. Only the current occurrence can stop it.
-  function presentation(send, eligible) {
-    let run, state = {}
-    const listeners = new Set()
+  // Permission belongs to the page's connection generation, not the tab body.
+  // Only the active ticket may retain a view or request a body page.
+  function presentation(send, eligible, foreground) {
+    let run, state = {}, switching
+    const listeners = new Set(), grants = new Map()
     function publish(next) { state = next; for (const fn of listeners) fn() }
     function release(key) { if (key) send('stop', { key }).catch(() => {}) }
-    function stop(owner, reason = 'stopped') {
+    function forget(grant) {
+      if (grants.get(grant.id) !== grant) return
+      grants.delete(grant.id)
+      release(grant.key)
+    }
+    function stop(owner, reason = 'stopped', hidden = false) {
       if (!run || run.owner !== owner) return
       const old = run
       run = undefined
       publish({ owner, reason })
       old.abort.abort()
-      release(old.key)
+      if (!old.grant) release(old.key)
+      else if (!hidden) forget(old.grant)
+      else if (old.reader) send('hide', { key: old.key, reader: old.reader }).catch(() => {})
     }
     function show(owner) {
       owner.visible = true
       function leave() {
         owner.visible = false
         owner.signal.removeEventListener('abort', leave)
-        stop(owner, 'lost')
+        stop(owner, 'lost', true)
       }
       owner.signal.addEventListener('abort', leave, { once: true })
+      check()
+      const grant = grants.get(owner.sessionId)
+      if (grant && grant.online === owner.online && eligible(owner)) start(owner, grant.permission)
       return leave
     }
     function check() {
-      if (run && !eligible(run.owner)) stop(run.owner, 'lost')
+      if (run && !eligible(run.owner)) stop(run.owner, 'lost', true)
+      if (!foreground) return
+      const { sessionId, online } = foreground()
+      let arriving
+      for (const grant of grants.values()) {
+        if (grant.online !== online) { forget(grant); continue }
+        const selected = grant.id === sessionId
+        if (selected === grant.selected) continue
+        grant.selected = selected
+        if (selected) arriving = grant
+        else {
+          grant.interrupted = true
+          // Send the release before admitting another session, even if both
+          // changes are published within a single React commit.
+          const epoch = ++grant.epoch
+          switching = send('suspend', { key: grant.key, epoch }).catch(() => {
+            if (grant.epoch === epoch) forget(grant)
+          })
+        }
+      }
+      if (arriving) {
+        const { key, id } = arriving, epoch = ++arriving.epoch
+        Promise.resolve(switching).then(() => {
+          if (grants.get(id) !== arriving || arriving.epoch !== epoch) return
+          return send('foreground', { key, epoch })
+        }).catch(error => {
+          if (arriving.epoch === epoch && error?.message !== 'busy') forget(arriving)
+        })
+      }
+    }
+    function keep() {
+      check()
+      for (const grant of grants.values()) {
+        const epoch = grant.epoch
+        send('keep', { key: grant.key }).catch(() => {
+          if (epoch !== grant.epoch) return
+          if (run?.grant === grant) stop(run.owner, 'disconnected')
+          else forget(grant)
+        })
+      }
+    }
+    function clear() {
+      stop(run?.owner, 'lost')
+      for (const grant of grants.values()) forget(grant)
     }
     async function start(owner, permission = false) {
       if (run) return
       if (!eligible(owner)) return publish({ owner, reason: 'unavailable' })
-      const ticket = run = { owner, abort: new AbortController() }
+      const id = owner.sessionId, online = owner.online, saved = grants.get(id)
+      if (saved) permission = saved.permission
+      const modern = permission?.version === 2
+      const ticket = run = { owner, abort: new AbortController(), grant: saved, key: saved?.key }
       const { signal } = ticket.abort
       const current = () => { check(); return run === ticket }
-      publish({ owner, phase: 'authorizing' })
+      publish({ owner, phase: saved ? 'resuming' : 'authorizing' })
       try {
-        const input = { sessionId: owner.sessionId }
-        if (permission === true) input.allowApprovedLine = true
-        else if (permission) input.content = permission
-        const { key } = await send('prepare', input, signal)
-        if (typeof key !== 'string' || !key) throw Error()
-        if (!current()) return release(key)
-        ticket.key = key
-        let next = await send('start', { key }, signal)
+        if (switching) await switching
+        if (!current()) return
+        if (!saved) {
+          const input = { sessionId: id }
+          if (permission === true) input.allowApprovedLine = true
+          else if (permission) input.content = permission
+          const { key } = await send('prepare', input, signal)
+          if (typeof key !== 'string' || !key) throw Error()
+          if (!current()) return release(key)
+          ticket.key = key
+        }
+        const { key } = ticket
+        let next = saved ? await send('resume', { key, epoch: ++saved.epoch }, signal) : await send('start', { key }, signal)
+        if (!current()) {
+          if (saved && next?.reader) send('hide', { key, reader: next.reader }).catch(() => {})
+          return
+        }
+        if (modern) {
+          if (typeof next.reader !== 'string' || !next.reader) throw Error()
+          ticket.reader = next.reader
+        }
+        const reader = modern ? { reader: ticket.reader } : {}
         let last = -1
         while (current()) {
           const { phase, revision, view } = next
-          if (!Number.isSafeInteger(revision) || revision < 0 || revision < last) throw Error()
+          if (!index(revision) || revision < last || next.reader !== ticket.reader) throw Error()
           if (revision === last) {
             // A heartbeat carries no evidence; keep the latest complete projection.
             if (phase !== state.phase || view !== undefined) throw Error()
-          } else if (phase === 'waiting' && !state.view && view === undefined) {
-            publish({ owner, phase })
           } else {
-            if (phase !== 'connected') throw Error()
-            await validate(view, permission)
+            if (phase === 'connected') await validate(view, permission)
+            else if (phase !== 'waiting' || state.view || view !== undefined) throw Error()
             if (!current()) return
-            publish({ owner, phase, view })
+            if (modern && !ticket.grant) {
+              ticket.grant = { key, id, online, permission, epoch: 0, selected: true }
+              grants.set(id, ticket.grant)
+            }
+            const readPage = async ({ id, page }, cancel) => {
+              const active = () => current() && state.revision === revision && !cancel?.aborted
+              if (!modern || !active()) throw Error()
+              const result = await send('page', { key, ...reader, revision, id, page },
+                cancel ? AbortSignal.any([signal, cancel]) : signal)
+              if (!active()) throw Error()
+              return result
+            }
+            publish({ owner, phase, view, revision, resumed: !!saved && last < 0, interrupted: !!saved?.interrupted, readPage })
           }
           last = revision
           if (!current()) return
           await pause(signal)
           if (!current()) return
-          next = await send('watch', { key, revision }, signal)
+          next = await send('watch', { key, ...reader, revision }, signal)
         }
       } catch (error) {
-        if (run === ticket) stop(owner, state.phase !== 'authorizing' ? 'disconnected' :
-          error?.message === 'busy' ? 'busy' : 'unavailable')
+        if (run !== ticket) return
+        if (state.phase === 'resuming' && error?.message === 'busy') return publish({ owner, phase: 'busy' })
+        stop(owner, state.phase !== 'authorizing' ? 'disconnected' : error?.message === 'busy' ? 'busy' : 'unavailable')
       }
     }
-    return { show, start, stop, check, clear: () => stop(run?.owner, 'lost'),
+    function retry(owner) {
+      if (state.phase !== 'busy' || state.owner !== owner || !grants.has(owner.sessionId)) return
+      stop(owner, 'lost', true)
+      return start(owner)
+    }
+    return { show, start, stop, check, clear, keep, retry,
       getSnapshot: () => state, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) } }
   }
 
@@ -312,6 +480,15 @@
     }
     return records
   }
+  function through(records, index) {
+    const past = records.slice(0, index + 1)
+    const limit = past.at(-1)?.request?.after ?? past.at(-1)?.seq
+    return past.map(row => {
+      if (!(row.request?.usageSeq > limit)) return row
+      const { inputTokens, usageSeq, ...request } = row.request
+      return { ...row, request }
+    })
+  }
   function focus(past) {
     const start = past.findLastIndex(r => r.kind === 'turn_started')
     const turn = past.slice(Math.max(0, start))
@@ -319,8 +496,51 @@
     const latest = turn.slice(Math.max(0, turn.lastIndexOf(prompt)))
     const tool = latest.findLast(r => r.kind.startsWith('tool_'))
     const answer = latest.findLast(r => r.kind === 'model_reply' || r.kind === 'tool_request')
-    const assembled = latest.findLast(r => r.request)
+    // New questions and tool results do not change the last model input.
+    const assembled = past.findLast(r => r.request)
     return { prompt, answer, tool, assembled, turn: past.at(-1)?.turn ?? past[start]?.turn, latest }
+  }
+  function navigate(state, event, records) {
+    const reading = state.reading ? { context: true } : null
+    switch (event.type) {
+      case 'toggle': return { ...state, reading: state.reading ? null : { context: true } }
+      case 'read': {
+        const item = records.find(r => r.seq === event.seq)
+        if (!item) return state
+        return { ...state, reading: item.request ? { context: true, jump: event.jump, request: item.request.id } :
+          { seq: item.seq, at: event.at, turn: event.turn } }
+      }
+      case 'seek': {
+        const item = records.find(r => r.seq === event.seq)
+        const inspect = item?.compact || (reading && (item?.kind.startsWith('tool_') || ['model_reply', 'prompt_received'].includes(item?.kind)))
+        return { fixed: pin(records, event.seq, state.fixed), reading: inspect ? { seq: item.seq, turn: item.turn } : reading }
+      }
+      case 'live': return { fixed: null, reading }
+      default: return state
+    }
+  }
+  function readingAt(reading, frame, past) {
+    if (reading && !reading.context && (reading.seq === past.at(-1)?.seq ||
+        reading.turn === frame.turn && reading.at === frame.assembled?.seq)) return past.find(item => item.seq === reading.seq)
+    return frame.assembled
+  }
+  // The retained timeline is the queue. A deadline carries no payload, and is
+  // measured from display time (not from the host's publication timestamp).
+  const dwell = new Map([['prompt_received', 650], ['assembled', 800], ['model_reply', 900],
+    ['tool_request', 950], ['tool_result_success', 1100], ['tool_result_failure', 1100],
+    ['compaction_start', 750], ['compaction_summary', 850], ['compaction_replaced', 1200],
+    ['compaction_end', 650], ['compaction_prune', 800], ['turn_canceled', 650], ['turn_stopped', 650], ['turn_ended', 600]])
+  function playback(records, cursor, now, catchUp = false) {
+    if (!records.length) return null
+    const last = records.length - 1
+    let i = cursor ? records.findIndex(r => r.seq === cursor.seq) : -1
+    if (i === last) return cursor
+    if (catchUp || (cursor && i < 0)) i = last
+    else if (i >= 0 && now < cursor.until) return cursor
+    else {
+      do { i++ } while (i < last && !dwell.has(records[i].kind))
+    }
+    return { seq: records[i].seq, until: now + (dwell.get(records[i].kind) ?? 0) }
   }
   function partChanges({ delta, verified }) {
     const changes = new Map()
@@ -332,7 +552,30 @@
     }
     return changes
   }
-  if (typeof window === 'undefined') return { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, partChanges }
+  // A later replacement without an intervening request has no intermediate
+  // model input. Never infer provenance from similar text or a shared role.
+  function compressionAt(past, compact) {
+    const events = past.filter(r => r.compact === compact)
+    const replaced = events.find(r => r.kind === 'compaction_replaced')
+    if (!replaced) return { events }
+    const before = past.find(r => r.request && r.request.id === replaced.before)?.request
+    const next = past.slice(past.indexOf(replaced) + 1).find(r => r.request || r.kind === 'compaction_replaced')
+    // An evicted intermediate request cannot be replaced by the first newer
+    // one still in the window. The retained IDs must start at this boundary.
+    const missing = !!next?.request && !before && next.request.id > 1 && !past.some(r => r.request && r.request.id < next.request.id)
+    const after = missing ? undefined : next?.request, changes = new Map()
+    const prior = new Map(before?.parts.map(p => [p.id, p]))
+    for (const p of after?.parts ?? []) {
+      if (!p.id) continue
+      const old = prior.get(p.id)
+      if (p.compact === compact && p.seq === replaced.seq) changes.set(p.id, '压缩摘要')
+      else if (old && old.role === p.role && old.body && old.body.id === p.body?.id && !old.body.masked && !old.body.truncated) changes.set(p.id, '保留')
+      else if (before && !old && p.seq > before.after && !p.compact) changes.set(p.id, '另行新增')
+      else if (before && !old && before.coverage === '完整') changes.set(p.id, '其他变化')
+    }
+    return { events, replaced, before, after, changes, missing, superseded: next?.kind === 'compaction_replaced' }
+  }
+  if (typeof window === 'undefined') return { open, eligible, send, presentation, pin, position, choices, validate, timeline, focus, navigate, playback, partChanges, checkPage, through, compressionAt, readingAt }
 
   window.__ModuleLoader__.load({ id, factory(require) {
     const { createElement: h, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = require('react')
@@ -346,7 +589,7 @@
       space: 'M2 5h8l2 3h10v12H2z', file: 'M5 2h10l4 4v16H5zM14 2v5h5M9 12h6m-6 4h4',
       hide: 'M4 21 20 3M8 6q-4 1-6 6l3 4m5 2q8 1 12-6l-3-4M9 12a3 3 0 0 1 3-3m3 3a3 3 0 0 1-3 3',
       view: 'M2 12q10-15 20 0-10 15-20 0M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
-      stop: 'M5 5h14v14H5z', pin: 'M6 3h12v18l-6-4-6 4z', replay: 'M4 10a8 8 0 1 1 1 7M4 4v6h6',
+      stop: 'M5 5h14v14H5z', pause: 'M8 5v14M16 5v14', pin: 'M6 3h12v18l-6-4-6 4z', replay: 'M4 10a8 8 0 1 1 1 7M4 4v6h6',
       latest: 'M3 12h13m-6-6 6 6-6 6M21 4v16', back: 'm15 6-6 6 6 6', next: 'm9 6 6 6-6 6',
       ok: 'm4 12 5 5L20 6', fail: 'm7 7 10 10M17 7 7 17', gap: 'M2 12h4m12 0h4M12 4 7 20M17 4l-5 16',
       request: 'M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0', wait: 'M5 3h14M5 21h14M7 3v4l10 10v4M17 3v4L7 17v4',
@@ -378,7 +621,8 @@
       const useEnglish = () => useSyncExternalStore(subscribeLanguage, language)?.startsWith('en')
       const label = () => language()?.startsWith('en') ? 'Classroom' : '课堂示教'
       const available = owner => eligible(owner, connection, sidebar, document.hidden)
-      const stream = presentation(send.bind(null, connection), available)
+      const stream = presentation(send.bind(null, connection), available,
+        () => ({ sessionId: mountedSession(), online: connection.isLoopback && generation.getSnapshot() }))
       const hidden = () => document.hidden
       function observePage(fn) {
         document.addEventListener('visibilitychange', fn)
@@ -387,8 +631,10 @@
       ctx.effect(() => {
         const off = generation.subscribe(stream.check), unmount = sidebar.mounted.subscribe(stream.check)
         const unlisten = observePage(stream.check)
+        const keep = setInterval(stream.keep, 45000)
         window.addEventListener('pagehide', stream.clear)
         return () => {
+          clearInterval(keep)
           off(); unmount(); stream.clear()
           unlisten()
           window.removeEventListener('pagehide', stream.clear)
@@ -409,12 +655,8 @@
       }
       function Setup({ owner, reason }) {
         const en = useEnglish()
-        const [dialogue, setDialogue] = useState(false), [context, setContext] = useState(false)
-        const [selection, setSelection] = useState(''), [confirmed, confirm] = useState(false)
+        const [selection, setSelection] = useState('')
         const materials = choices(selection)
-        const requested = dialogue || context || !!selection.trim()
-        const check = (value, update, label) => h('label', { className: 'tp-row' }, h('input', {
-          type: 'checkbox', checked: value, onChange: e => { confirm(false); update(e.target.checked) } }), label)
         const status = {
           busy: en ? 'In use' : '已占用', unavailable: en ? 'Unavailable' : '不可用',
           disconnected: en ? 'Disconnected' : '已断开',
@@ -425,18 +667,17 @@
           status ? box('tp-row', icon(reason === 'busy' ? 'lock' : 'gap'), bold(status)) : reason && icon('ok', en ? 'Cleared' : '已清空')),
           h('div', { className: 'tp-boundary', role: 'img', 'aria-label': boundary },
             box('tp-unfiltered', icon('user'), icon('gap')), box('tp-filtered', icon('lock'))),
-          h('section', { className: 'tp-choice' }, h('h3', null, en ? 'Current conversation' : '当前会话'),
-            check(dialogue, setDialogue, en ? 'Questions and public replies' : '提问与公开回答'),
-            check(context, setContext, en ? 'Request composition and changes' : '请求组成与变化'),
-            h('label', null, en ? 'Before sharing · reviewed alias:lines' : '投屏前填写 · 已审别名：行号',
+          h('section', { className: 'tp-choice' }, h('h3', null, en ? 'Dedicated, non-sensitive conversation only' : '仅用于无敏教学专用会话'),
+            h('p', null, en ? 'Show public Q&A, model inputs including instructions and tool definitions, and selected lines. Closing the sidebar keeps this permission.' :
+              '展示公开问答、模型输入（含指令和工具定义）及选定材料行。关闭右栏后授权仍有效。'),
+            h('p', null, boundary),
+            h('label', null, en ? 'Optional · reviewed alias:lines' : '可选 · 已审材料别名：行号',
               h('textarea', { rows: 2, value: selection, maxLength: 2048, autoComplete: 'off', spellCheck: false,
                 placeholder: '实验记录：2,3', 'aria-invalid': !materials,
-                onChange: e => { confirm(false); const value = e.target.value; setSelection(/[^\u4e00-\u9fff0-9:：,，\n]/u.test(value) ? '' : value) } })),
-            requested && check(confirmed, confirm, en ? 'Confirm dedicated classroom session and scope' : '确认这是专用教学会话，允许展示以上内容'),
-            button(requested ? (en ? 'Authorize selected content' : '授权本次示教内容') : (en ? 'Observe status only' : '仅观察状态'),
-              () => stream.start(owner, requested ? { version: 1, dialogue, context, materials,
-                ...context ? { verifiedAdditions: true } : {} } : false),
-              { disabled: !!requested && (!confirmed || !materials), className: 'tp-primary' })))
+                onChange: e => { const value = e.target.value; setSelection(/[^\u4e00-\u9fff0-9:：,，\n]/u.test(value) ? '' : value) } })),
+            button(en ? 'Enable for this conversation' : '启用本会话示教',
+              () => stream.start(owner, { version: 2, dialogue: true, context: true, materials, verifiedAdditions: true }),
+              { disabled: !materials, className: 'tp-primary' })))
       }
       function Panel({ sessionId, useTabInfo }) {
         const { tab, sidebar: layout, panel } = useTabInfo()
@@ -453,8 +694,13 @@
         if (!visible || !connection.isLoopback || tab.signal.aborted) content = box('tp-row', icon('lock'), '不可用')
         else if (!online) content = box('tp-row', icon('gap'), '已断开')
         else if (state.phase && state.owner !== owner) content = box('tp-row', icon('lock'), '已占用')
-        else if (state.view) content = h(Board, { view: state.view, stop })
-        else if (state.phase) content = box('tp-row', icon('wait'), bold(state.phase === 'waiting' ? '等待会话激活' : '授权中'), button('停止并清空', stop))
+        else if (state.phase === 'busy') content = box('tp-row', icon('lock'), bold('已占用'),
+          button('重试', () => stream.retry(owner)), button('撤销授权', stop))
+        else if (state.view) content = h(Board, { view: state.view, revision: state.revision, readPage: state.readPage,
+          resumed: state.resumed, interrupted: state.interrupted, stop })
+        else if (state.phase) content = box('tp-row', icon('wait'),
+          bold(state.phase === 'waiting' ? '等待会话激活' : state.phase === 'resuming' ? '恢复中' : '授权中'),
+          button(state.phase === 'authorizing' ? '取消' : '撤销授权', stop))
         else {
           const reconnected = state.owner?.signal === tab.signal && state.owner.online !== online
           content = h(Setup, { key: online.id, owner, reason: reconnected ? 'restored' : state.owner === owner ? state.reason : undefined })
@@ -478,7 +724,7 @@
       switch (row?.kind) {
         case 'turn_started': return { title: '轮次开始', mark: 'start' }
         case 'prompt_received': return { title: '提问', mark: 'user', from: 'user' }
-        case 'assembled': return { title: `组装请求 ${row.request.id}`, mark: 'stack' }
+        case 'assembled': return { title: `组装请求 ${row.request.id}`, mark: 'stack', from: 'app', to: 'model' }
         case 'step_started': case 'next_step': return { title: `步骤 ${row.step}`, mark: 'start' }
         case 'step_ended': return { title: `步骤 ${row.step} 结束`, mark: 'end' }
         case 'tool_request': return { title: row.read || row.schedule ? '请求读取' : '请求工具', mark: 'request', from: 'model' }
@@ -488,6 +734,11 @@
         case 'turn_ended': return { title: '轮次结束', mark: 'end' }
         case 'turn_canceled': return { title: '取消', mark: 'cancel' }
         case 'turn_stopped': return { title: '轮次中止', mark: 'gap' }
+        case 'compaction_start': return { title: '开始压缩', mark: 'start' }
+        case 'compaction_summary': return { title: row.auxiliary ? '辅助摘要调用' : '压缩摘要', mark: 'stack' }
+        case 'compaction_replaced': return { title: '压缩替换', mark: 'stack' }
+        case 'compaction_end': return { title: row.failed ? '压缩未完成' : '压缩结束', mark: row.failed ? 'gap' : 'end' }
+        case 'compaction_prune': return { title: '工具裁剪', mark: 'stack' }
         case 'unattributed': return { mark: 'gap', label: '归属不明' }
         case 'unknown': return { mark: 'unknown', label: '未确认' }
         default: return { mark: 'wait', label: '等待' }
@@ -526,7 +777,7 @@
 
     // Each route stays attached to the measured chamber edges. Layout never drives
     // playback: the CSS motion path changes in place, keyed only by event/replay.
-    function Wires({ from, mark, tick }) {
+    function Wires({ from, to, mark, tick }) {
       const svg = useRef(null)
       const [routes, update] = useState([])
       useLayoutEffect(() => {
@@ -546,10 +797,7 @@
             const a = point(rects[name], vertical ? .5 : user ? 1 : 0, vertical ? lower || link ? 0 : 1 : .5)
             const b = link ? point(tool, vertical ? .5 : 1, vertical ? 1 : .5) : column ?
               point(app, name === 'model' ? .74 : .26, lower ? 1 : 0) : point(app, user ? 0 : 1, user ? .5 : lower ? .75 : .25)
-            const [x, y] = a, [u, v] = b, mx = (x + u) / 2, my = (y + v) / 2
-            const curve = vertical ? `${x} ${my},${u} ${my}` : `${mx} ${y},${mx} ${v}`
-            const angle = Math.atan2(vertical ? v - y : 0, vertical ? 0 : u - x) * 180 / Math.PI
-            return { name, a, b, d: `M${x} ${y} C${curve},${u} ${v}`, mx, my, angle }
+            return { name, a, b, vertical }
           }))
         }
         const observer = new ResizeObserver(measure)
@@ -557,132 +805,302 @@
         measure()
         return () => observer.disconnect()
       }, [])
-      return h('svg', { ref: svg, className: 'tp-wires', 'aria-hidden': true }, routes.map(({ name, d, a, b, mx, my, angle }) => {
-        const active = name === from, failed = active && mark === 'fail'
+      return h('svg', { ref: svg, className: 'tp-wires', 'aria-hidden': true }, routes.map(({ name, a, b, vertical }) => {
+        const reverse = from === 'app' && to === name
+        const active = reverse || name === from, failed = active && mark === 'fail'
+        const [x, y] = reverse ? b : a, [u, v] = reverse ? a : b, mx = (x + u) / 2, my = (y + v) / 2
+        const curve = vertical ? `${x} ${my},${u} ${my}` : `${mx} ${y},${mx} ${v}`
+        const angle = Math.atan2(vertical ? v - y : 0, vertical ? 0 : u - x) * 180 / Math.PI
+        const d = `M${x} ${y} C${curve},${u} ${v}`
         const track = { offsetPath: `path("${d}")` }
         return h('g', { key: name, className: active ? 'tp-lit' : undefined },
           h('path', { d, className: 'tp-rail', pathLength: 100, strokeDasharray: failed ? '34 32 34' : undefined }),
           h('circle', { cx: a[0], cy: a[1], r: 4.5 }), h('circle', { cx: b[0], cy: b[1], r: 4.5 }),
           active && h('g', { key: tick },
-            h('circle', { cx: a[0], cy: a[1], r: 8, className: 'tp-origin' }),
+            h('circle', { cx: x, cy: y, r: 8, className: 'tp-origin' }),
             failed ? h('path', { d: 'M-6 7 -1 -7 M1 7 6 -7', className: 'tp-break', transform: `translate(${mx} ${my})` }) :
-              h('path', { d: 'M-6 -5 1 0 -6 5', className: 'tp-tip', transform: `translate(${b}) rotate(${angle}) translate(-8 0)` }),
-            !failed && h('circle', { cx: b[0], cy: b[1], r: 10, className: 'tp-arrive' }),
+              h('path', { d: 'M-6 -5 1 0 -6 5', className: 'tp-tip', transform: `translate(${u} ${v}) rotate(${angle}) translate(-8 0)` }),
+            !failed && h('circle', { cx: u, cy: v, r: 10, className: 'tp-arrive' }),
             h('path', { className: 'tp-packet', style: track, d: failed ? 'M-3 -7h6l4 4v6l-4 4h-6l-4-4v-6z' :
               mark === 'ok' ? 'M-7 -5h14V5H-7z' : 'M-6 0a6 6 0 1 0 12 0 6 6 0 1 0-12 0' })))
       }))
     }
-    function summary(request) {
-      if (!request.parts.length) return request.coverage === '完整' ? '无消息或工具定义' : '组成未确认'
-      const counts = new Map()
-      for (const { source } of request.parts) counts.set(source, (counts.get(source) ?? 0) + 1)
-      return [...counts].map(([source, count]) => source + (count > 1 ? ` ×${count}` : '')).join(' · ')
+    function summary(request, jump) {
+      const { parts, inputTokens, contextWindow } = request
+      const changes = partChanges(request), groups = []
+      let definitions = 0, firstDefinition
+      for (const [i, part] of parts.entries()) {
+        const { source, role } = part
+        if (role === 'definition') {
+          firstDefinition ??= i
+          definitions++
+          continue
+        }
+        const change = changes.get(part.id), previous = groups.at(-1)
+        if (previous?.source === source && previous.role === role && previous.change === change) previous.count++
+        else groups.push({ source, role, change, i, count: 1 })
+      }
+      // Preserve the start and most recent inputs in a bounded overview. Each
+      // block jumps to the original position, including across the omitted span.
+      const visible = groups.length > 4 ? [groups[0], null, ...groups.slice(-2)] : groups
+      const short = { 系统指令: '系统', 开发指令: '开发', 压缩摘要: '摘要', 当前提问: '提问', 工具返回: '返回', 运行上下文: '环境', 未关联: '未知' }
+      const blocks = visible.map(group => {
+        if (!group) return button('…', () => jump(groups[1].i), { key: 'more', 'aria-label': '查看中间消息' })
+        const { source, role, change, i, count } = group
+        const name = short[source] ?? (role === 'assistant' ? '模型' : '用户')
+        const marker = change === '新增' ? '+' : change === '变化' ? 'Δ' : ''
+        return button([marker, name, count > 1 && h('small', { key: 'count' }, ` ×${count}`)], () => jump(i),
+          { key: i, className: 'tp-context-block', 'data-source': source, 'data-kind': role, 'data-change': change,
+            'aria-label': `${change ?? ''}${source} · ${name} ×${count}` })
+      })
+      const measured = index(inputTokens) && contextWindow > 0
+      return box('tp-composition', box('tp-blocks', blocks.length ? blocks : !definitions &&
+        (request.coverage === '完整' ? '无消息或工具定义' : '组成未确认')),
+        box('tp-meta', definitions > 0 && button(`工具定义 ${definitions}`, () => jump(firstDefinition), { className: 'tp-definitions' }),
+          measured && h('span', { className: 'tp-usage' }, `${inputTokens} / ${contextWindow} Token`)))
     }
     function partialComparison(request) {
       if (!request.verified) return request.coverage === '局部' && '局部'
       return box('tp-row tp-counts', h('span', null, '局部对照'),
         h('strong', null, `已确认新增 ${request.verified.added.length} 条`))
     }
-    function RequestDetail({ request, past, select }) {
-      const { parts, delta } = request
-      const changes = partChanges(request)
+    const labels = { user: '用户', assistant: '模型', system: '系统', developer: '开发者', tool: '工具', definition: '定义', unknown: '未知' }
+    // Only an expanded block has a reader. IDs are immutable within a grant;
+    // a changed revision cancels pending reads and a missing ID unmounts it.
+    function Body({ body, readPage, definition }) {
+      const [pages, setPages] = useState([]), [target, load] = useState(0)
+      const [query, search] = useState(''), [raw, setRaw] = useState(false)
+      const [failed, fail] = useState(false), [hit, choose] = useState(0)
+      const page = pages.length, { id, masked, truncated } = body
+      useLayoutEffect(() => {
+        if (page > target || page >= body.pages) return
+        const abort = new AbortController()
+        async function read() {
+          try {
+            const value = await readPage({ id, page }, abort.signal)
+            const text = checkPage(body, page, value)
+            if (!abort.signal.aborted) setPages(prev => [...prev, text])
+          } catch { if (!abort.signal.aborted) fail(true) }
+        }
+        fail(false); read()
+        return () => abort.abort()
+      }, [id, page, target, readPage])
+      const text = pages.join(''), more = page < body.pages
+      let contents = text
+      if (query) {
+        let pos = -1
+        for (let i = 0; i <= hit; i++) {
+          pos = text.indexOf(query, pos < 0 ? 0 : pos + query.length)
+          if (pos < 0) break
+        }
+        if (pos >= 0) contents = h('span', null, text.slice(0, pos), h('mark', null, query), text.slice(pos + query.length))
+      }
+      const region = useRef(null)
+      useLayoutEffect(() => {
+        const target = region.current.querySelector('mark'), pane = region.current.closest('.tp-evidence')
+        if (target && pane) pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - 64
+      }, [query, hit, page])
+      let schema
+      if (definition && !more && !truncated && !query) {
+        try { schema = JSON.parse(text) } catch { /* show the screened text verbatim */ }
+      }
+      return h('section', { ref: region, className: 'tp-body' },
+        box('tp-row tp-find', h('input', { type: 'search', placeholder: '查找本项', 'aria-label': '查找本项', maxLength: 128,
+          value: query, onChange: e => { search(e.target.value); choose(0); if (e.target.value) load(body.pages - 1) } }),
+          query && button(typeof contents === 'string' ? hit ? '回到首处' : more ? '查找中' : '未找到' : '下一处',
+            () => choose(typeof contents === 'string' ? 0 : hit + 1)),
+          schema && button(raw ? '描述与参数' : '原始定义', () => setRaw(!raw)),
+          masked && '局部遮盖', truncated && '已截断', body.quoted && '含近期引用 · 局部可见'),
+        schema && !raw ? box('tp-quote', typeof schema.description === 'string' && h('p', null, schema.description),
+          schema.parameters !== undefined && h('div', null, bold('参数约束'), '\n', JSON.stringify(schema.parameters, null, 2))) :
+          box('tp-quote', text ? contents : page ? '空内容' : !failed && '读取中…'),
+        failed ? '正文不可用' : more && button(`继续阅读 · ${page}/${body.pages}`, () => load(page), { disabled: page <= target }))
+    }
+    function bodyView(body, readPage, definition = false) {
+      return h(Body, { key: body.id, body, readPage, definition })
+    }
+    function RequestDetail({ request, past, select, readPage, jump, compare, special }) {
+      const { parts } = request, delta = compare && request.delta
+      const changes = special ?? (compare ? partChanges(request) : new Map())
       const bySeq = new Map(past.map(item => [item.seq, item]))
       const previous = bySeq.get(`R${delta?.from}`)?.request
-      const labels = { user: '用户', assistant: '模型', system: '系统', developer: '开发者', tool: '工具', definition: '定义', unknown: '未知' }
-      function part(p, i, removed = false) {
-        const item = bySeq.get(p.seq)
-        const change = changes.get(p.id) ?? ''
-        return h('div', { key: `${removed}-${i}`, className: 'tp-part', 'data-change': change },
-          box('tp-row', change && bold(change), h('span', null, p.source), p.role !== 'definition' && h('span', null, labels[p.role]),
-            item && button(`[${p.seq}]`, () => select(p.seq)), !item?.text && !item?.error && !p.name && icon('hide', '仅组成')),
-          p.name && box('tp-row', bold('读取'), p.fields.map(field => ({ file_path: '文件', offset: '起始行', limit: '行数' })[field]).join(' · ')),
-          item?.text ? payload(item, true) : item?.error && bold(item.error))
+      const [active, setActive] = useState(jump), tools = useRef(null), chosen = useRef(null)
+      useLayoutEffect(() => { setActive(jump) }, [jump])
+      useLayoutEffect(() => {
+        if (!chosen.current) return
+        if (parts[active]?.role === 'definition') tools.current.open = true
+        const pane = chosen.current.closest('.tp-evidence')
+        pane.scrollTop += chosen.current.getBoundingClientRect().top - pane.getBoundingClientRect().top - 16
+      }, [active])
+      function part(p, i) {
+        const item = bySeq.get(p.seq), change = changes.get(p.id) ?? '', open = i === active
+        const definition = p.role === 'definition'
+        return h('div', { key: i, ref: open ? chosen : null, className: 'tp-part', 'data-role': p.role, 'data-change': change },
+          h('details', { open }, h('summary', { onClick: e => { e.preventDefault(); setActive(open ? undefined : i) } },
+            change && bold(`${change} · `), p.compact ? '应用 · 压缩摘要' : p.source,
+            definition ? ` · ${p.name ?? '名称不可见'}` : ` · ${labels[p.role]}`),
+          open && (p.body ? bodyView(p.body, readPage, definition) : item?.text ? payload(item, true) : '正文不可用'),
+          item && button(`定位交接 [${p.seq}]`, () => select(p.seq))),
+          !open && item?.text && payload(item, true), item?.error && bold(item.error))
       }
-      // Group only adjacent metadata with the same role and baseline. Keep every item in order.
-      const groups = []
-      for (const [i, p] of parts.entries()) {
-        const fold = !p.name && p.seq === undefined && (!delta || changes.get(p.id) === '沿用')
-        const last = groups.at(-1)
-        if (!fold || !last?.fold || last.source !== p.source || last.role !== p.role)
-          groups.push({ fold, role: p.role, source: p.source, key: i, items: [] })
-        groups.at(-1).items.push(part(p, i))
-      }
-      return box('tp-parts', groups.map(({ source, key, items }) => items.length === 1 ? items[0] :
-        h('details', { key }, h('summary', null, `${delta ? '沿用 ' : ''}${source} ×${items.length}`), items)),
-        previous?.parts.filter(p => changes.get(p.id) === '移除').map((p, i) => part(p, i, true)),
-        delta?.omitted.map(seq => button(`未纳入 · 工具返回 [${seq}]`, () => select(seq), { key: seq })))
+      const messages = [], definitions = []
+      parts.forEach((p, i) => (p.role === 'definition' ? definitions : messages).push(part(p, i)))
+      return box('tp-parts', !parts.length && (request.coverage === '完整' ? '输入为空' : '组成未确认'), messages,
+        definitions.length > 0 && h('details', { ref: tools, className: 'tp-tools' }, h('summary', null, `工具定义 · ${definitions.length}`), definitions),
+        previous?.parts.filter(p => changes.get(p.id) === '移除').map((p, i) => part(p, `old${i}`)),
+        delta && delta.omitted.map(seq => button(`未纳入 · 工具返回 [${seq}]`, () => select(seq), { key: seq })))
     }
-    function Scene({ row, frame, current, tick, inspect, content }) {
-      const { from, mark } = current
+    function Scene({ row, frame, current, tick, inspect }) {
+      const { from, to = 'app', mark } = current
       const { prompt, answer, tool, assembled, latest } = frame
-      const messages = latest.filter(item => action(item).from)
       const request = assembled?.request
-      const inspectItem = item => item && button(payload(item, false, true), () => inspect(item.seq), { className: 'tp-peek' })
-      function node(role, body) {
-        const lit = role === from || (role === 'app' && current.title)
-        return h('div', { className: 'tp-node', 'data-role': role, 'data-lit': !!lit },
-          box('tp-cap', icon(role), bold(role === 'tool' && row?.schedule ? '读取工具' : roles[role])), body)
+      const assembling = !!request && row?.seq === assembled.seq
+      const call = latest.findLastIndex(item => item.seq === assembled?.seq)
+      const output = answer && latest.lastIndexOf(answer) > call ? answer : null
+      const returned = tool && tool.kind !== 'tool_request'
+      const operation = returned ? latest.find(item => item.seq === tool.requestSeq) : tool
+      const pending = new Set()
+      for (const item of latest) {
+        if (item.kind === 'tool_request') pending.add(item.seq)
+        if (item.requestSeq !== undefined) pending.delete(item.requestSeq)
       }
-      const slot = box('tp-slot', box('tp-row tp-events', bold(content ? '本轮会话' : '交接记录'),
-        messages.length > 4 && h('span', null, `+${messages.length - 4}`),
-        messages.slice(-4).map(item => {
-          const { title, mark } = action(item)
-          return button(box('tp-row', icon(mark), title, item.call && ` #${item.call}`, item.added && icon('add', '会话新增')), () => inspect(item.seq),
-            { key: item.seq, className: 'tp-message', 'data-mark': mark, 'aria-current': item === row })
-        })),
-        content && tool && (tool.text || tool.error) && button(payload(tool, false, true), () => inspect(tool.seq),
-          { className: 'tp-result', 'data-mark': action(tool).mark }),
-        content ? request && button(box('tp-request-body', box('tp-row', icon('stack'), bold(`请求组成 ${request.id}`),
-          icon('next'), partialComparison(request), request.delta &&
-          box('tp-row tp-counts', h('span', null, `沿用 ${request.delta.kept.length}`), h('strong', null, `新增 ${request.delta.added.length}`),
+      function node(role, body, label) {
+        const lit = from && (role === from || role === to)
+        return h('div', { className: 'tp-node', 'data-role': role, 'data-lit': !!lit },
+          box('tp-cap', icon(role), bold(roles[role]), label && h('span', null, label)), body)
+      }
+      function preview(item) {
+        if (!item) return null
+        const asking = item.kind === 'tool_request'
+        return button(box('tp-preview', asking && bold(`${action(item).title}${item.name ? ` · ${item.name}` : ''}`),
+          item.schedule ? box('tp-file', icon('file'), '课程安排表') : payload(item, false, true)),
+        () => inspect(item.seq), { className: 'tp-peek' })
+      }
+      const dispatch = box('tp-dispatch', bold('任务调度'),
+        box('tp-handoff', icon(mark), bold(current.title ?? current.label)),
+        from && box('tp-direction', roles[from], ' → ', roles[to]),
+        pending.size > 0 && h('span', null, `${pending.size} 项未见返回`))
+      const context = box('tp-context', !request ? box('tp-row', icon('stack'), bold('模型上下文')) :
+        button(box('tp-request-body', box('tp-row', icon('stack'), bold(`模型上下文 ${request.id}`), icon('next')),
+          partialComparison(request), request.delta && box('tp-row tp-counts', bold(`新增 ${request.delta.added.length}`),
             h('span', null, `移除 ${request.delta.removed.length}`), request.delta.changed.length > 0 && h('span', null, `变化 ${request.delta.changed.length}`))),
-          h('span', null, summary(request))), () => inspect(assembled.seq),
-          { className: 'tp-request-card', 'aria-current': row === assembled }) : h('div', { className: 'tp-context', 'data-added': !!row?.added },
-          box('tp-row', icon('stack'), bold('会话记录'), row?.added ?
-            box('tp-delta', icon('add', '会话新增'), `#${row.call}`) : icon('unknown', '变化未知')),
-          row?.added && payload(row)))
-      const target = row?.schedule && box('tp-file', icon('file'), '课程安排表')
+        () => inspect(assembled.seq), { className: 'tp-request-card', 'aria-current': assembling }),
+        request && summary(request, i => inspect(assembled.seq, i)))
+      const status = tool && action(tool)
+      const observed = tool && box('tp-operation',
+        operation && button(box('tp-action', icon('request'), h('span', null, action(operation).title,
+          (operation.read || operation.name) && ` · ${operation.read?.alias ?? operation.name}`)),
+          () => inspect(operation.seq), { className: 'tp-invoke' }),
+        returned && button(box('tp-preview', box('tp-action', icon(status.mark), bold(status.title)), payload(tool, false, true)),
+          () => inspect(tool.seq), { className: 'tp-result', 'data-mark': status.mark }))
+      const resource = returned && (tool.read || tool.schedule) && box('tp-paper',
+        box('tp-action', icon('file'), bold(tool.read?.alias ?? '课程安排表')),
+        box('tp-action', icon(status.mark), tool.error ?? status.title))
+      const auxiliary = row?.kind === 'compaction_summary' && row.auxiliary
+      const model = auxiliary ? box('tp-action', icon('stack'), '压缩摘要') :
+        output ? preview(output) : assembling && box('tp-action', icon('wait'), '等待返回')
       return h('div', { className: 'tp-scene', 'data-active': !!from },
-        node('user', content ? inspectItem(prompt) : from === 'user' && payload(row)), node('app', slot),
-        node('model', content ? inspectItem(answer) : from === 'model' && (row.kind === 'tool_request' ? box('tp-row', icon('request'), `#${row.call}`, target) : payload(row))),
+        node('user', preview(prompt)), node('app', box('tp-slot', dispatch, context)),
+        node('model', model, !auxiliary && call >= 0 && `#${request.id}${request.model ? ` · ${request.model}` : ''}`),
         box('tp-barrier', icon('lock', '职责隔离')),
-        node('tool', content ? tool && button(box('tp-row', icon(action(tool).mark), action(tool).title, `#${tool.call}`), () => inspect(tool.seq)) : from === 'tool' && box('tp-row', icon(mark), `#${row.call}`, !row.added && payload(row))),
-        node('space', content && tool?.read ? box('tp-paper', bold(tool.read.alias), tool.kind !== 'tool_request' && inspectItem(tool)) : icon('hide', '内容不可见')),
-        h(Wires, { from, mark, tick }))
+        node('tool', observed), node('space', resource), h(Wires, { from, to, mark, tick }))
     }
-    function evidence(row, current, select, past) {
-      const comparison = row.request?.delta ?? row.request?.verified
-      return h(Fade, { className: 'tp-evidence', vertical: true, key: row.seq }, h('aside', { 'aria-label': '当前依据' },
-        box('tp-row', bold(row.request ? `请求 ${row.request.id}` : `[${row.seq}]`), row.request && partialComparison(row.request),
-          row.step !== undefined && h('span', null, `步骤 ${row.step}`), index(row.ms) && h('span', null, `+${row.ms} ms`),
-          comparison && button(`对照请求 ${comparison.from}`, () => select(`R${comparison.from}`)),
-          row.requestSeq !== undefined && button(box('tp-row', icon('back'), `请求 [${row.requestSeq}]`), () => select(row.requestSeq)),
-          row.added && box('tp-row', icon('link'), icon('add'), '会话新增', !row.read && icon('unknown', '后续请求包含未知'))),
-        row.schedule && box('tp-row', icon('file'), '课程安排表', row.text && h('span', null, 'L2')),
-        row.request ? h(RequestDetail, { request: row.request, past, select }) : current.from && payload(row, true)))
+    function Compression({ compact, past, select, readPage, gaps }) {
+      const { events, replaced, before, after, changes, superseded, missing } = compressionAt(past, compact)
+      const [original, setOriginal] = useState(null)
+      const originals = new Map(replaced?.originals?.map(item => [item.seq, item]))
+      const rows = new Map(past.map(item => [item.seq, item]))
+      return box('tp-compression', box('tp-row', bold(`压缩 ${compact}`), events.map(event =>
+        button(action(event).title, () => select(event.seq), { key: event.seq }))),
+        !replaced ? events.some(e => e.kind === 'compaction_prune') ? '仅裁剪' : '未确认替换' :
+          box('tp-parts', before ? button(`压缩前 · 请求 ${before.id}`, () => select(`R${before.id}`)) : '压缩前请求不可用',
+            h('details', null, h('summary', null, `被替换原文 · ${replaced.shadowed.length} 项`),
+              replaced.shadowed.map(seq => {
+                const source = originals.get(seq), item = rows.get(seq), body = source?.body ?? item?.body
+                return h('div', { key: seq }, button(`[${seq}] ${labels[source?.role] ?? (item && action(item).title) ?? '不可用'}`,
+                  () => setOriginal(original === seq ? null : seq), { disabled: !body }),
+                replaced.omitted.includes(seq) && ' 摘要生成时略过', body && original === seq && bodyView(body, readPage))
+              })),
+            replaced.cut && '生成摘要时另有工具裁剪', bold('实际替换消息 · 应用'),
+            replaced.body ? bodyView(replaced.body, readPage) : '正文不可用',
+            after ? box('tp-parts', button(`压缩后 · 请求 ${after.id}`, () => select(`R${after.id}`)),
+              !after.parts.some(p => p.compact === compact) && '未确认带入这份摘要',
+              h(RequestDetail, { request: after, special: changes, past, select, readPage })) :
+              superseded ? '再次替换前未见主请求' : gaps || missing ? '后续请求未确认' : '等待后续主请求'))
     }
-    function Board({ view, stop }) {
-      const [fixed, setFixed] = useState(null), [expanded, expand] = useState(false), [replay, repeat] = useState(0)
+    function Reader({ row, assembled, reading, past, select, readPage, inspect, gaps }) {
+      const [mode, choose] = useState(row.compact ? 'compact' : 'input')
+      const [large, enlarge] = useState(false)
+      const { request } = row, comparison = request?.delta ?? request?.verified
+      const options = [...new Set(past.map(item => item.compact).filter(Boolean))]
+      const [choice, pick] = useState(null)
+      const compact = options.includes(choice) ? choice : row.compact ?? options.at(-1)
+      const compare = mode === 'compare' && !!comparison
+      return h(Fade, { className: 'tp-evidence', vertical: true }, h('aside', { 'aria-label': '模型上下文', 'data-zoom': large },
+        box('tp-row', bold(request ? `模型上下文 ${request.id}` : action(row).title),
+          request && partialComparison(request), button(large ? '还原字号' : '放大正文', () => enlarge(!large))),
+        box('tp-row', assembled && button('本次输入', () => request ? choose('input') : inspect(assembled.seq),
+          { 'aria-pressed': !!request && mode === 'input' }),
+          request && button('与上次对比', () => choose('compare'), { disabled: !comparison, 'aria-pressed': compare }),
+          compact && button('压缩对照', () => choose('compact'), { 'aria-pressed': mode === 'compact' }),
+          mode === 'compact' && options.length > 1 && h('select', { 'aria-label': '选择压缩操作', value: compact,
+            onChange: e => pick(Number(e.target.value)) }, options.map(id => h('option', { key: id, value: id }, `压缩 ${id}`)))),
+        mode === 'compact' && compact ? h(Compression, { key: compact, compact, past, select, readPage, gaps }) :
+          request ? box('tp-parts-wrap', compare && button(`上次 · 请求 ${comparison.from}`, () => select(`R${comparison.from}`)),
+            h(RequestDetail, { request, past, select, readPage, compare, jump: reading.request === request.id ? reading.jump : undefined })) :
+            box('tp-parts', row.name && bold(row.name), row.requestSeq !== undefined && button(`工具请求 [${row.requestSeq}]`, () => select(row.requestSeq)),
+              row.body ? bodyView(row.body, readPage) : row.text || row.error || row.read ? payload(row, true) : '正文不可用')))
+    }
+    function Board({ view, stop, revision, resumed, readPage, interrupted }) {
+      const [{ fixed, reading }, setNavigation] = useState({ fixed: null, reading: null })
+      const [replay, repeat] = useState(0)
+      const expanded = !!reading
       const { gaps, stopped } = view
-      const records = useMemo(() => timeline(view), [view])
-      const { index, row, added } = position({ records }, fixed)
-      useLayoutEffect(() => { if (!row) expand(false) }, [!!row])
-      const current = fixed && !row ? { mark: 'gap', title: '依据已撤回' } : action(row), past = records.slice(0, index + 1)
+      const records = useMemo(() => timeline(view).filter(r => !['step_started', 'step_ended', 'next_step'].includes(r.kind)), [view])
+      const [cursor, setCursor] = useState(() => playback(records, null, performance.now(), resumed))
+      const liveIndex = cursor ? records.findIndex(r => r.seq === cursor.seq) : -1
+      const { index, row, added } = fixed ? position({ records }, fixed) :
+        { index: liveIndex, row: records[liveIndex], added: 0 }
+      const backlog = fixed ? added : records.length - 1 - liveIndex
+      useLayoutEffect(() => {
+        if (fixed) return
+        const next = playback(records, cursor, performance.now(), stopped || gaps.length > 0)
+        if (next !== cursor) { setCursor(next); return }
+        if (backlog > 0) {
+          let timer
+          function advance() {
+            const now = performance.now()
+            if (now < cursor.until) timer = setTimeout(advance, Math.ceil(cursor.until - now))
+            else setCursor(playback(records, cursor, now))
+          }
+          advance()
+          return () => clearTimeout(timer)
+        }
+      }, [records, fixed, cursor, backlog, stopped, gaps.length])
+      const current = fixed && !row ? { mark: 'gap', title: view.windowed ? '已移出回看窗口' : '记录不可用' } : action(row)
+      const past = row ? through(records, index) : []
       const frame = focus(past)
+      const detail = readingAt(reading, frame, past)
+      const waiting = interrupted && !view.requests?.length ? '切换期间未观察，等待下一次请求' : '等待模型请求'
       const canPlay = !!current.from && !stopped && !gaps.length
       const tick = `${row?.seq}-${replay}`
       const selected = useRef(null), viewport = useRef(null), locate = useRef(false), moveFocus = useRef(false)
+      function move(event) { setNavigation(state => navigate(state, event, records)) }
       function select(seq) {
         locate.current = true
-        setFixed(pin(records, seq, fixed))
+        move({ type: 'seek', seq })
       }
       const step = delta => {
         const next = records[index + (delta < 0 && !row ? 0 : delta)]
         if (next) select(next.seq)
       }
-      const toggle = () => { if (row) { select(row.seq); expand(!expanded) } }
-      const inspect = seq => { select(seq); expand(true) }
-      const follow = () => { if (fixed) { locate.current = true; setFixed(null); expand(false) } }
+      const toggle = () => move({ type: 'toggle' })
+      const inspect = (seq, jump) => move({ type: 'read', seq, jump, turn: frame.turn, at: frame.assembled?.seq })
+      const follow = () => {
+        locate.current = true
+        setCursor(playback(records, null, performance.now(), true))
+        move({ type: 'live' })
+      }
       const play = () => { if (canPlay) { select(row.seq); repeat(n => n + 1) } }
       // Only a teacher action moves the vertical viewport. Never scroll a host ancestor.
       useLayoutEffect(() => {
@@ -693,7 +1111,7 @@
         area.scrollTop = target ? target.getBoundingClientRect().top - area.getBoundingClientRect().top + area.scrollTop - 12 : 0
         if (moveFocus.current) selected.current?.focus({ preventScroll: true })
         moveFocus.current = false
-      }, [fixed, expanded])
+      }, [fixed, expanded, cursor])
       useLayoutEffect(() => {
         const item = selected.current, strip = item?.parentElement.parentElement
         if (!strip) return
@@ -711,7 +1129,7 @@
         if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.isComposing || event.defaultPrevented ||
             event.target.isContentEditable || !event.currentTarget.contains(event.target) || event.target.closest('input,textarea,select')) return
         const action = { arrowleft: () => step(-1), arrowright: () => step(1), e: toggle, l: follow, r: play,
-          escape: expanded && row ? toggle : fixed ? follow : undefined }[event.key.toLowerCase()]
+          escape: expanded ? toggle : fixed ? follow : undefined }[event.key.toLowerCase()]
         if (!action) return
         if (event.key.startsWith('Arrow') && event.target.closest('.tp-history')) moveFocus.current = true
         event.preventDefault(); event.stopPropagation(); action()
@@ -720,27 +1138,34 @@
         return button(icon(name), fn, { 'aria-label': label, title: label, disabled, ...props })
       }
       return h('section', { className: 'tp-board', tabIndex: 0, 'aria-label': '课堂示教', onKeyDown: key,
-        'data-fixed': !!fixed, 'data-motion': canPlay, 'data-mark': current.mark },
+        'data-fixed': !!fixed, 'data-motion': canPlay, 'data-mark': current.mark,
+        'data-position': row?.seq, 'data-backlog': backlog, 'data-revision': revision },
         box('tp-head', box('tp-source', h(Icon, { size: 17 }), '实测', !records.length && !stopped && !gaps.length && '已连接'),
-          fixed && box('tp-row tp-fixed', icon('pin'), '已固定'), stopped && icon('stop', '已停止接收'),
+          fixed ? box('tp-row tp-fixed', icon('pin'), '回放') : !stopped && h('span', { className: 'tp-live' }, backlog ? `待播 ${backlog}` : '实时'),
+          stopped && icon('stop', '已停止接收'), view.windowed && icon('gap', '较早记录已移出'),
           row && frame.turn !== undefined && h('span', null, `第 ${frame.turn} 轮`),
           (gaps.length > 0 || (fixed && !row)) && box('tp-gap', icon('gap', gaps.join('、') || '记录缺失')),
-          button(box('tp-row', icon('stop'), '停止并清空'), stop, { className: 'tp-stop' }),
-          box('tp-banner', h('h2', { className: 'tp-row', 'aria-live': 'polite' }, icon(current.mark, current.label), current.title,
+          button(box('tp-row', icon('stop'), '撤销授权'), stop, { className: 'tp-stop' }),
+          box('tp-banner', h('h2', { className: 'tp-row', 'aria-live': 'polite' }, icon(current.mark, current.label),
+          !row && !fixed && interrupted ? waiting : current.title ?? current.label,
           row?.call && ` #${row.call}`, row?.missingPendingResult && icon('gap', '缺少返回')),
-          current.from && box('tp-route', roles[current.from], ' → ', roles.app),
-          control('view', expanded ? '收起依据' : '展开依据', toggle, !row, { 'aria-expanded': expanded }))),
+          current.from && box('tp-route', roles[current.from], ' → ', roles[current.to ?? 'app']),
+          control('view', expanded ? '收起模型上下文' : '展开模型上下文', toggle, !row && !expanded, { 'aria-expanded': expanded }))),
         box('tp-main', h(Fade, { className: 'tp-scroll', area: viewport, vertical: true },
-          h(Scene, { row, current, tick, frame, inspect, content: view.version === 1 })), expanded && row && evidence(row, current, select, past)),
+          h(Scene, { row: past.at(-1), current, tick, frame, inspect, content: !!view.version })), expanded &&
+          (detail ? h(Reader, { key: `${detail.seq}:${reading.jump ?? ''}`, row: detail, assembled: frame.assembled,
+            reading, past, select, readPage, inspect, gaps: !!gaps.length || stopped }) :
+            box('tp-evidence', fixed && !row || gaps.length || stopped ? '记录不可用' : waiting))),
         box('tp-foot', h(Fade, { className: 'tp-strip' }, h('div', { className: 'tp-history' },
-          (fixed ? past : records).map(item => {
+          past.map(item => {
             const { mark, title, label } = action(item)
             return button(box('tp-row', icon(mark, label), title, item.call && ` #${item.call}`),
-              () => row === item && canPlay ? play() : select(item.seq),
-              { key: item.seq, ref: row === item ? selected : null, 'aria-pressed': row === item, 'data-mark': mark })
+              () => row.seq === item.seq && canPlay ? play() : select(item.seq),
+              { key: item.seq, ref: row.seq === item.seq ? selected : null, 'aria-pressed': row.seq === item.seq, 'data-mark': mark })
           }))), box('tp-row', control('back', '上一条', () => step(-1), index < 1),
+          control('pause', '暂停', () => select(row.seq), !row || !!fixed),
           control('next', '下一条', () => step(1), !records[index + 1]), control('replay', '重播动作', play, !canPlay),
-          button(box('tp-row', icon('latest'), '返回最新', added > 0 && ` +${added}`), follow, { disabled: !fixed }))))
+          button(box('tp-row', icon('latest'), '返回实时', added > 0 && ` +${added}`), follow, { disabled: !fixed && !backlog }))))
     }
 
     const entryStyle = `
@@ -767,58 +1192,85 @@
 .tp-class [data-mark=request]{--ink:#1d4ed8}.tp-class [data-mark=ok]{--ink:#047857}.tp-class [data-mark=fail]{--ink:#b91c1c}
 .tp-class :is(.tp-head,.tp-foot,.tp-evidence,.tp-node,.tp-scene){background:white;border:1px solid var(--line);border-radius:11px;box-shadow:0 2px 6px #0f172a0b,0 6px 15px #33415508}
 .tp-class :is(.tp-head,.tp-foot){flex:none;padding:.45em;gap:.45em}
-.tp-class .tp-head{border-top:4px solid var(--ink)}.tp-class .tp-source{background:#0f172a;color:white;font-size:.88em;font-weight:700;border-radius:6px;padding:.42em .6em}
+.tp-class .tp-head{border-top:4px solid var(--ink);height:6.65em;align-content:space-between;white-space:nowrap}.tp-class .tp-source{background:#0f172a;color:white;font-size:.88em;font-weight:700;border-radius:6px;padding:.42em .6em;flex-wrap:nowrap}
+.tp-class .tp-live{color:#065f46;font-weight:650}.tp-class .tp-head :is(.tp-row,.tp-banner){flex-wrap:nowrap}
 .tp-class .tp-fixed{color:#92400e;background:#fef3c7;padding:.3em .55em;border-radius:6px;font-size:.9em;font-weight:700;gap:.2em}.tp-class .tp-fixed svg{fill:#fcd34d}.tp-class .tp-gap{color:#b91c1c}
 .tp-class button.tp-stop{margin-inline-start:auto;background:#fff7f7;color:#991b1b;border-color:#dc9a9a;font-weight:600}
-.tp-class .tp-banner{flex:1 0 100%;color:var(--ink)}.tp-class .tp-banner h2{font-size:1.24em;gap:.3em;margin-right:auto}
+.tp-class .tp-banner{flex:1 0 100%;color:var(--ink)}.tp-class .tp-banner h2{font-size:1.18em;gap:.3em;margin-right:auto;overflow:auto;scrollbar-width:none}.tp-class .tp-banner :is(.tp-route,button),.tp-class button.tp-stop{flex:none}
 .tp-class .tp-head>span{font-size:.9em}.tp-class .tp-board button[aria-expanded=true]{background:var(--tint);border-color:var(--accent)}
 .tp-class .tp-fade{--direction:to right;--left:0px;--right:0px;mask-image:linear-gradient(var(--direction),transparent,#000 var(--left),#000 calc(100% - var(--right)),transparent);overscroll-behavior:contain}
 .tp-class .tp-before{--left:1.65em}.tp-class .tp-after{--right:1.9em}.tp-class .tp-fade[data-vertical=true]{--direction:to bottom}
 .tp-class .tp-main{flex:1;min-height:10em;display:flex;flex-direction:column;gap:.55em}
 .tp-class .tp-scroll{flex:1;overflow:auto;container:cutaway / inline-size;overflow-anchor:none}
-.tp-class .tp-scene{min-height:100%;position:relative;display:grid;align-content:center;grid-template-columns:1fr 2.2em 1fr;grid-template-areas:'user . model' '. . .' 'app app app' '. . wall' 'tool . space';grid-template-rows:auto minmax(2.4em,1fr) auto minmax(2.6em,1fr) auto;padding:.72em;background:radial-gradient(#cfd9e6 1px,transparent 1px) 0 0/19px 19px,#f8fafd}
-.tp-class .tp-node{--cap:#dce4ee;--fg:#0f172a;align-self:stretch;border-color:#afbed0;min-height:4.5em;text-align:center;padding-bottom:.42em}
+.tp-class .tp-scene{height:100%;min-height:34em;position:relative;display:grid;grid-template-columns:1fr 2.2em 1fr;grid-template-areas:'user . model' '. . .' 'app app app' '. . wall' 'tool . space';grid-template-rows:1fr 2.35em 1.42fr 2.55em 1fr;padding:.72em;background:radial-gradient(#cfd9e6 1px,transparent 1px) 0 0/19px 19px,#f8fafd}
+.tp-class .tp-node{--cap:#dce4ee;--fg:#0f172a;display:grid;grid-template-rows:2.2em minmax(0,1fr);align-items:center;border-color:#afbed0;min-height:0;overflow:hidden;text-align:center}
 .tp-class .tp-node[data-role=user]{grid-area:user}.tp-class .tp-node[data-role=app]{grid-area:app;--cap:#0f172a;--fg:white;border-color:#334155;box-shadow:0 6px 18px #0f172a1c}
-.tp-class .tp-node[data-role=model]{grid-area:model;--cap:#1e3a8a;--fg:white;background:#f4f7ff;display:flex;flex-direction:column}
-.tp-class .tp-node[data-role=model]>.tp-peek{margin:auto}.tp-class .tp-params{justify-content:center}
+.tp-class .tp-node[data-role=model]{grid-area:model;--cap:#1e3a8a;--fg:white;background:#f4f7ff}
+.tp-class .tp-params{justify-content:center}
 .tp-class .tp-node[data-role=tool]{grid-area:tool;--cap:#115e59;--fg:white}.tp-class .tp-node[data-role=space]{grid-area:space;--cap:#334155;--fg:white}
-.tp-class .tp-cap{background:var(--cap);color:var(--fg);border-radius:9px 9px 0 0;padding:.4em .55em;margin-bottom:.32em;gap:.38em;justify-content:center;line-height:1.2}
-.tp-class .tp-node>:is(svg,.tp-row){margin:auto;justify-content:center;color:var(--ink);font-weight:700}
+.tp-class .tp-cap{align-self:stretch;background:var(--cap);color:var(--fg);padding:0 .55em;gap:.38em;line-height:1.2;flex-wrap:nowrap;white-space:nowrap}
+.tp-class .tp-cap strong{flex:none}.tp-class .tp-cap span{overflow:hidden;text-overflow:ellipsis;font-size:.88em}
 .tp-class .tp-node[data-lit=true]{border-color:var(--ink);box-shadow:0 0 0 2px var(--ink),0 6px 16px #0f172a18}
-.tp-class .tp-scene[data-active=true] .tp-node[data-lit=false]:not(:has(.tp-peek)){opacity:.75}
-.tp-class .tp-node:is([data-role=tool],[data-role=space]):not(:has(button,.tp-paper)){border-style:dashed;--cap:#e2e8f0;--fg:#475569}
+.tp-class .tp-scene[data-active=true] .tp-node[data-lit=false]:not(:has(button,.tp-paper)){opacity:.75}
+.tp-class .tp-node:is([data-role=tool],[data-role=space]):not(:has(.tp-result,.tp-paper)){border-style:dashed;--cap:#e2e8f0;--fg:#475569}
 .tp-class .tp-barrier{grid-area:wall;display:grid;place-items:center;align-self:center;padding:.16em;background:repeating-linear-gradient(-45deg,#e1e7ef 0 7px,#f4f7fb 7px 14px);border:1px solid #afbed0;border-radius:6px}
 .tp-class .tp-barrier svg{padding:.1em;background:white;border-radius:3px}
-.tp-class .tp-file{display:flex;align-items:center;gap:.25em;font-size:.9em}
-.tp-class :where(.tp-history button,.tp-message,.tp-node[data-lit=false]){--ink:#334155}
-.tp-class .tp-slot{margin:0 .42em;background:#eef3f9;padding:.4em;border:1px solid #d5deeb;display:grid;gap:.42em;border-radius:8px;font-size:.92em}
-.tp-class .tp-events{gap:.36em}.tp-class .tp-counts{margin-inline-start:auto;font-size:.94em;column-gap:.75em}.tp-class .tp-counts strong{color:#047857}
+.tp-class :is(.tp-action,.tp-file,.tp-handoff){display:flex;align-items:center;justify-content:center;gap:.32em}
+.tp-class :where(.tp-history button,.tp-node[data-lit=false]){--ink:#334155}
+.tp-class .tp-slot{align-self:stretch;background:#eef3f9;padding:.4em;display:grid;grid-template-columns:35fr 65fr;grid-template-rows:minmax(0,1fr);gap:.4em;font-size:.95em}
+.tp-class :is(.tp-dispatch,.tp-context){display:grid;align-content:center;gap:.35em;background:white;border:1px solid #d5deeb;border-radius:8px;overflow:hidden;padding:.35em}
+.tp-class .tp-dispatch{color:var(--ink)}.tp-class .tp-dispatch>strong{font-size:.92em;color:#475569}
+.tp-class .tp-handoff{font-size:1.06em}.tp-class .tp-direction{font-size:.93em}
+.tp-class .tp-context{container:composition / inline-size;color:#193d83;background:#f8faff;border-color:#b6cbee}
+.tp-class .tp-context>.tp-row{justify-content:center}
+.tp-class .tp-counts{margin-inline-start:auto;font-size:.94em;column-gap:.75em}.tp-class .tp-counts strong{color:#047857}
 .tp-class .tp-params span{background:#e1ebff;border-radius:5px;padding:.12em .4em;white-space:normal;font-weight:500;font-size:.94em}
 .tp-class .tp-route{background:var(--tint);border-radius:2em;padding:.24em .75em;font-weight:650;font-size:.9em}
-.tp-class button.tp-peek{width:calc(100% - .65em);border:0;background:transparent;padding:.16em .38em;font-size:1.08em;font-weight:650}
-.tp-class .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.45;max-height:9lh;text-wrap:pretty}
+.tp-class :is(button.tp-peek,button.tp-result){align-self:stretch;container-type:size;overflow:hidden;padding:.1em .3em;font-size:1em;font-weight:650}
+.tp-class button.tp-peek{border:0;background:transparent;font-size:1.06em}
+.tp-class .tp-preview .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.45;max-height:min(4lh,100cqh - .8em);text-wrap:pretty}
+.tp-class .tp-result .tp-preview .tp-excerpt[data-vertical=true]{max-height:min(4lh,100cqh - 2.4em)}
 .tp-class .tp-excerpt[data-vertical=true] span,.tp-class .tp-quote{overflow-wrap:anywhere;max-width:100%}
 .tp-class .tp-node[data-role=model] .tp-excerpt{text-align:center;font-size:1.1em;color:#193d83}
 .tp-class .tp-request-body,.tp-class .tp-parts{display:grid;gap:.3em;text-align:start;width:100%}
-.tp-class button.tp-result{font-size:1.08em;font-weight:700;color:var(--ink);border-inline-start:4px solid currentColor}
+.tp-class .tp-operation{padding:.3em;display:grid;gap:.2em;overflow:hidden}
+.tp-class .tp-operation:has(.tp-result){align-self:stretch;grid-template-rows:1.65em minmax(0,1fr)}
+.tp-class button.tp-invoke{padding:.05em .2em}.tp-class .tp-invoke .tp-action{white-space:nowrap}
+.tp-class .tp-invoke span{overflow:hidden;text-overflow:ellipsis}
+.tp-class button.tp-result{color:var(--ink);border-inline-start:4px solid currentColor}
 .tp-class .tp-parts summary{cursor:pointer;padding:.4em .6em;background:#f1f5f9;color:#475569}
 .tp-class .tp-part button{padding:.1em .4em;margin-inline-start:auto}.tp-class .tp-part>.tp-row>span+span{color:#475569;font-size:.9em}
-.tp-class button.tp-request-card{background:#e1ebff;border:1px solid #8daeed;color:#193d83;text-align:start;font-size:1em}
+.tp-class button.tp-request-card{background:#e1ebff;border:1px solid #8daeed;padding:.18em .38em;font-size:1em}
+.tp-class .tp-request-body{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:.1em .45em}
+.tp-class .tp-request-body .tp-row{gap:.25em}.tp-class .tp-request-body .tp-counts{margin:0;column-gap:.5em}
 .tp-class .tp-part{padding:.5em;border-left:3px solid #94a3b8;background:#f1f5f9}.tp-class .tp-part[data-change=新增]{border-color:#047857;background:#ecfdf5;color:#065f46}
 .tp-class .tp-part[data-change=移除]{border-color:#be123c;background:#fff1f2;color:#881337}.tp-class .tp-part[data-change=变化]{border-color:#a16207;background:#fffbeb}
 .tp-class .tp-paper{margin:.4em;background:#f8fafc;border:1px solid var(--line);border-radius:4px;padding:.4em}
 .tp-class .tp-cut{display:inline-block;width:2.8em;height:.65em;margin-inline-start:.35em;background:repeating-linear-gradient(-55deg,currentColor 0 1px,transparent 1px 4px);mask-image:linear-gradient(to right,#000,transparent)}
-.tp-class button.tp-message{display:grid;padding:.32em .45em;gap:.18em;font-size:1em;color:var(--ink);border-radius:6px}
-.tp-class button.tp-message[aria-current=true]{border-color:var(--ink);font-weight:700}
-.tp-class .tp-context{padding:.32em .45em;border-radius:6px;border:1px dashed #afbed0;color:#475569}
-.tp-class .tp-context>.tp-row{gap:.22em}.tp-class .tp-delta{display:flex;align-items:center;white-space:nowrap}
-.tp-class .tp-context[data-added=true]{background:#dcfce7;color:var(--ink);border:1px solid currentColor;font-weight:700}
+.tp-class :is(.tp-blocks,.tp-meta){display:flex;align-items:center;gap:.27em}
+.tp-class .tp-blocks button{padding:.25em .1em;border-radius:5px}
+.tp-class button.tp-context-block{flex:1;color:#334155;background:#e2e8f0;border-color:#cbd5e1;font-weight:650;white-space:nowrap}
+.tp-class .tp-context-block[data-kind=user]{color:#1e3a8a;background:#dbeafe}
+.tp-class .tp-context-block[data-kind=assistant]{color:#3730a3;background:#e0e7ff}
+.tp-class .tp-context-block[data-kind=tool]{color:#065f46;background:#d1fae5}
+.tp-class .tp-context-block[data-source=运行上下文]{color:#155e75;background:#cffafe}
+.tp-class .tp-context-block[data-source=压缩摘要]{color:#6b21a8;background:#f3e8ff}
+.tp-class .tp-context-block[data-change=新增]{border-color:#047857}
+.tp-class .tp-meta:not(:empty){margin-top:.3em;justify-content:space-between;color:#475569}
+.tp-class button.tp-definitions{padding:.1em .4em;white-space:nowrap}.tp-class .tp-usage{font-size:.86em}
+@container composition (max-width:24em){.tp-class .tp-context-block small{display:none}}
+@container composition (max-width:16em){.tp-class .tp-meta{flex-wrap:wrap;gap:0}.tp-class .tp-blocks{gap:.12em}.tp-class .tp-blocks button{font-size:.86em}}
 .tp-class .tp-fragment{display:grid;grid-template-columns:minmax(0,1fr);text-align:left;padding:.24em .35em;border-block:1px solid color-mix(in srgb,currentColor 18%,transparent)}
 .tp-class .tp-excerpt{white-space:nowrap;overflow:hidden;text-align:left}.tp-class .tp-excerpt span{display:inline-block}
-.tp-class .tp-evidence{flex:none;overflow:auto;max-height:42%;border-top:4px solid var(--ink)}
+.tp-class .tp-evidence{flex:none;overflow:auto;height:42%;border-top:4px solid var(--ink);scrollbar-gutter:stable}
+.tp-class .tp-evidence aside[data-zoom=true] .tp-quote{font-size:1.42em}.tp-class .tp-body{padding-block:.35em}
+.tp-class .tp-find{position:sticky;top:0;background:#fff;padding:.35em;border:1px solid var(--line);border-radius:6px;z-index:1}
+.tp-class .tp-find input{flex:1 1 7em;color:inherit;background:#f8fafc;border:1px solid var(--line);padding:.3em;font:inherit;border-radius:4px}
+.tp-class .tp-evidence mark{color:#713f12;background:#fef08a}.tp-class .tp-tools>summary{background:var(--tint);color:#1e3a8a;font-weight:650}
+.tp-class .tp-compression{display:grid;gap:.5em}.tp-class .tp-compression>.tp-row{color:#6b21a8}
 .tp-class .tp-evidence aside{display:grid;gap:.38em;padding:.5em .65em}.tp-class .tp-evidence aside>.tp-row button{padding:.22em .45em}
 .tp-class .tp-evidence .tp-fragment{padding:.25em 0 0;border:0}.tp-class .tp-quote{font-size:1.06em;white-space:pre-wrap;padding:.24em .45em;border-left:3px solid currentColor}
-.tp-class .tp-foot{display:grid}.tp-class .tp-foot>.tp-row{justify-content:center;gap:.35em}.tp-class .tp-foot>.tp-row button:last-child{margin-left:auto}
+.tp-class .tp-foot{display:grid;grid-template-rows:3.45em 2.45em;align-items:stretch}.tp-class .tp-foot>.tp-row{justify-content:center;gap:.35em;flex-wrap:nowrap;white-space:nowrap}.tp-class .tp-foot>.tp-row button:last-child{margin-left:auto}.tp-class .tp-foot button .tp-row{flex-wrap:nowrap}
 .tp-class .tp-strip{position:relative;overflow-x:auto;scrollbar-width:thin}.tp-class .tp-history{display:flex;gap:.48em;width:max-content;min-width:100%;min-height:2.5em;padding:3px 2px 5px;background:linear-gradient(var(--line),var(--line)) center/100% 2px no-repeat}
 .tp-class .tp-history button{color:var(--ink);flex:none}.tp-class .tp-history button[aria-pressed=true]{font-weight:700;border-color:var(--ink);background:#f8fafd;box-shadow:0 0 0 1px var(--ink)}
 .tp-class [data-fixed=true] .tp-history button[aria-pressed=true]{background:#fffbeb;box-shadow:0 0 0 2px #d97706;border-color:transparent}
@@ -828,21 +1280,28 @@
 .tp-class [data-mark=request] .tp-lit .tp-rail{stroke-dasharray:6 6}.tp-class [data-mark=request] .tp-packet{fill:white;stroke:var(--ink);stroke-width:3}
 .tp-class [data-mark=fail] .tp-packet{offset-distance:29%}.tp-class .tp-arrive{stroke-width:1.6}
 @container cutaway (max-width:520px){
- .tp-class .tp-scene{grid-template-columns:1fr 1.8em .28fr 1.8em 1fr;grid-template-areas:'user user user . model' '. . . . .' 'app app app app app' '. . wall wall wall' 'tool . space space space';padding:.45em;grid-template-rows:auto minmax(2em,1fr) auto minmax(2.1em,1fr) auto}
- .tp-class button.tp-peek{font-size:1em;padding:.1em;width:calc(100% - .45em)}.tp-class .tp-cap{font-size:.95em;padding:.28em;gap:.25em}
- .tp-class .tp-slot{margin:0 .25em;padding:.25em}.tp-class .tp-message,.tp-class button.tp-request-card{padding:.25em .35em}
+ .tp-class .tp-scene{grid-template-columns:1fr 1.8em 1fr;min-height:32em;padding:.45em;grid-template-rows:1fr 2em 1.5fr 2.1em 1fr}
+ .tp-class button.tp-peek{font-size:1em;padding:.1em}.tp-class .tp-cap{font-size:.95em;padding:.28em;gap:.25em}
+ .tp-class .tp-slot{gap:.25em;padding:.25em}.tp-class :is(.tp-dispatch,.tp-context){padding:.2em;gap:.2em}
+ .tp-class .tp-handoff{flex-direction:column;font-size:1em}.tp-class .tp-params{font-size:.9em;gap:.15em}
 }
 @container cutaway (min-width:1100px){
- .tp-class .tp-scene{grid-template-columns:1.6fr 2.4em 2fr 2.4em 1fr 1.3em 1.45fr;grid-template-rows:1fr 3em 1fr;grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
- .tp-class .tp-node:is([data-role=user],[data-role=app]){align-self:center}.tp-class .tp-node[data-role=model]{align-self:end;min-height:7em}
- .tp-class .tp-node:is([data-role=tool],[data-role=space]){align-self:start;min-height:8.5em}.tp-class .tp-cap{padding-inline:.2em;gap:.22em;font-size:.94em}
+ .tp-class .tp-scene{min-height:25em;grid-template-columns:1.6fr 2.4em 2fr 2.4em 1.3fr 1.6em 1.15fr;grid-template-rows:1fr 3em 1fr;grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
+ .tp-class .tp-slot{grid-template-columns:1fr;grid-template-rows:40fr 60fr}
+ .tp-class .tp-cap{padding-inline:.2em;gap:.22em;font-size:.94em}
 }
 @container teaching (max-width:1039px){
  .tp-class .tp-main:has(.tp-evidence) .tp-slot{font-size:.86em;gap:.25em;padding:.25em}
 }
-@container teaching (min-width:1040px){.tp-class .tp-main{flex-direction:row}.tp-class .tp-evidence{width:37%;max-height:none;font-size:.9em}}
-@container teaching (min-width:560px){.tp-class .tp-foot{grid-template-columns:1fr auto}}
+@container teaching (max-width:420px){
+ .tp-class .tp-head{font-size:.92em;gap:.22em}.tp-class .tp-head>span:not(.tp-live){overflow:hidden;text-overflow:ellipsis}
+ .tp-class .tp-source svg,.tp-class button.tp-stop svg{display:none}.tp-class .tp-foot>.tp-row button{padding-inline:.35em}
+ .tp-class .tp-banner h2{font-size:1.08em}.tp-class .tp-route{padding-inline:.36em}
+}
+@container teaching (min-width:1040px){.tp-class .tp-main{flex-direction:row}.tp-class .tp-evidence{width:37%;height:100%;font-size:.9em}}
+@container teaching (min-width:560px){.tp-class .tp-foot{grid-template-columns:minmax(0,1fr) auto;grid-template-rows:3.45em}}
 @container teaching (min-width:740px){
+ .tp-class .tp-head{height:3.9em;align-content:center;flex-wrap:nowrap}
  .tp-class .tp-banner{flex:1 1 auto;padding-inline-start:.7em;border-left:1px solid var(--line)}.tp-class button.tp-stop{order:1}
  .tp-class[data-large=true] :is(.tp-board,.tp-setup){font-size:clamp(19px,1.6cqi,24px)}
 }

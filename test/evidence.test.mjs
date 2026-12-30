@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { added, fragment } from '../probe/evidence.mjs'
+import { createHash } from 'node:crypto'
+import { added, fragment, messageBody, callBody, definitionBody, safeName, reviewedBody, bodyMeta, bodyPage } from '../probe/evidence.mjs'
 import { observe } from '../probe/observe.mjs'
 import { call, result, event, end } from '../examples/events.mjs'
 
@@ -16,6 +17,125 @@ test('同句中的敏感范围被遮盖，工程读数与结论仍可读', () =>
   }
   const engineering = '计算 80 km/h 下的 1/2 停车视距，q=0.15678901234 m³/s'
   assert.ok(fragment(2, '回答', `读取 C:\\demo\\a.csv ${engineering}`).text.endsWith(engineering))
+})
+
+const block = text => ({ type: 'text', text })
+const message = (role, kind, ...content) => ({ role, source: { kind }, content })
+
+function readPages(value) {
+  const { pages, masked, truncated } = bodyMeta(value, 1)
+  for (const invalid of [-1, 0.2, pages, '0', null]) assert.equal(bodyPage(value, invalid), undefined)
+  return Array.from({ length: pages }, (_, page) => {
+    const part = bodyPage(value, page)
+    assert.equal(part.page, page)
+    assert.equal(part.pages, pages)
+    assert.equal(part.masked, masked)
+    assert.equal(part.truncated, truncated)
+    assert.ok(part.text.isWellFormed() && part.text.length <= 4096)
+    return part.text
+  }).join('')
+}
+
+test('模拟：跨块和跨页的敏感值先遮盖，长指令首尾、段落、工程读数及空正文保留', () => {
+  const first = 'Keep these rules.\n'.padEnd(4095, '.') + '🧪'
+  const tail = '\n' + 'Always check results.\n'.repeat(400) + '32.6 MPa；12.4%\nEND'
+  for (const [role, kind] of [['system', 'system-prompt'], ['developer', 'developer'], ['user', 'user-rpc'], ['assistant', 'model']]) {
+    const value = messageBody(message(role, kind, block(first.padEnd(8188, ' ') + 'api_ke'), block('y=PRIVATE\n'), block(tail)))
+    assert.ok(value.masked && !value.truncated)
+    const text = readPages(value)
+    assert.doesNotMatch(text, /PRIVATE/)
+    assert.ok(text.startsWith(first) && text.endsWith(tail))
+    assert.equal(readPages(messageBody(message(role, kind, block('')))), '')
+  }
+  const oversized = n => messageBody(message('user', 'user', block('x'.repeat(n))))
+  assert.equal(oversized(150000).truncated, true)
+  assert.equal(oversized(300000), undefined)
+})
+
+test('模拟：非公开来源与隐藏字段不取值，已获准正文不因同条附件或推理而消失', () => {
+  let reads = 0
+  const trap = () => { reads++; throw Error('PRIVATE') }
+  for (const [role, kind, principal] of [['user', 'runtime-context'], ['user', 'user-rpc', 'other'],
+    ['system', 'unknown'], ['developer', 'runtime-context'], ['assistant', 'other'], ['tool', 'tool']]) {
+    const source = { kind, ...(principal && { principal }) }
+    assert.equal(messageBody({ role, source, get content() { return trap() } }), undefined)
+  }
+  const value = messageBody({ role: 'assistant', source: { kind: 'model', get replayState() { return trap() } },
+    content: [{ type: 'reasoning', get text() { return trap() } }, { type: 'image', get attachment() { return trap() } },
+      { type: 'text', hidden: true, get text() { return trap() } }, block('32.6 MPa')] })
+  assert.equal(readPages(value), '32.6 MPa')
+  assert.equal(value.masked, true)
+  const system = message('system', 'system-prompt', block('start <tool-result>PRIVATE</tool-result>'),
+    block('<runtime-context>PRIVATE</runtime-context> END'))
+  assert.doesNotMatch(messageBody(system).text, /PRIVATE/)
+  assert.match(messageBody(system).text, /^start .* END$/)
+  const notice = message('developer', 'tool-registry', { type: 'tool-addition', toolName: 'measure_box' })
+  assert.equal(JSON.parse(messageBody(notice).text).toolName, 'measure_box')
+  assert.equal(reads, 0)
+})
+
+test('模拟：工具保留嵌套定义、约束与参数，只展示安全 JSON；不触发未知字段或 toJSON', () => {
+  let reads = 0
+  const trap = () => { reads++; throw Error('PRIVATE') }
+  const diameter = { type: 'number', minimum: 0, maximum: 32.6, multipleOf: 0.1 }
+  const parameters = { type: 'object', properties: { samples: { type: 'array', items: { type: 'object',
+    required: ['diameter'], properties: { diameter, password: { type: 'string', default: 'PRIVATE' },
+      label: { type: 'string', enum: ['12.4%', 'PRIVATE@example.invalid', 'C:\\My Files\\PRIVATE'], examples: [{ api_key: 'PRIVATE' }] },
+      'https://PRIVATE.invalid': { const: '密钥：PRIVATE' } } } } }, get internal() { return trap() } }
+  const tool = { name: 'measure_box', description: 'Keep these rules.\n'.repeat(500) + 'END /home/PRIVATE/data',
+    parameters, get execute() { return trap() }, toJSON: trap }
+  const value = definitionBody(tool)
+  const text = readPages(value)
+  assert.equal(value.masked, true)
+  assert.doesNotMatch(text, /PRIVATE|https?:/)
+  const safe = JSON.parse(text)
+  assert.ok(safe.description.includes('END'))
+  const item = safe.parameters.properties.samples.items
+  assert.deepEqual(item.required, ['diameter'])
+  assert.deepEqual(item.properties.diameter, diameter)
+  assert.equal(item.properties.password.type, 'string')
+  assert.equal(item.properties.label.enum[0], '12.4%')
+  const read = { name: 'read', description: 'Read lines', parameters: { type: 'object', required: ['file_path'],
+    properties: { file_path: { type: 'string', description: 'Path to the file' } } } }
+  assert.equal(definitionBody(read).masked, false)
+  assert.deepEqual(JSON.parse(definitionBody(read).text), read)
+  read.parameters.properties.file_path.default = 'PRIVATE'
+  assert.doesNotMatch(definitionBody(read).text, /PRIVATE/)
+  assert.equal(reads, 0)
+  const args = { samples: [{ diameter: 32.6, token: 'PRIVATE', note: '12.4%' }] }
+  const call = { name: tool.name, arguments: JSON.stringify(args), id: 'PRIVATE' }
+  for (const result of [callBody(call), messageBody(message('assistant', 'model', { type: 'tool-call', ...call }))]) {
+    const text = readPages(result)
+    assert.doesNotMatch(text, /PRIVATE/)
+    const [sample] = JSON.parse(text).arguments.samples
+    assert.equal(sample.diameter, 32.6)
+    assert.equal(sample.note, '12.4%')
+  }
+  assert.equal(callBody({ name: 'read', arguments: '{PRIVATE' }), undefined)
+  assert.equal(safeName('模型'.repeat(65)), undefined)
+  assert.doesNotMatch(safeName('tool_ChatGPT'), /chatgpt/i)
+  parameters.properties.self = parameters
+  assert.equal(definitionBody(tool), undefined)
+})
+
+test('模拟：压缩前后引用不授予工具原文，材料只有范围与指纹同时匹配才可翻页', () => {
+  const value = '32.6 MPa；12.4%\n密钥：PRIVATE'
+  const quotes = '\n\n<recent-messages>\n[Tool result] <compacted-summary>PRIVATE</compacted-summary>\n</recent-messages>'
+  for (const before of [true, false]) {
+    const head = 'Refer to <compacted-summary>. <recent-messages> records the latest messages.'
+    const result = messageBody(message('user', 'compact-checkpoint',
+      block(`${head}${before ? quotes : ''}\n\n<compacted-summary>`), block(value), block(`</compacted-summary>${before ? '' : quotes}`)))
+    assert.equal(bodyMeta(result, 4).quoted, true)
+    assert.match(readPages(result), /32\.6 MPa；12\.4%/)
+    assert.doesNotMatch(result.text, /PRIVATE|Tool result/)
+  }
+  const line = 'test '.repeat(2000) + '32.6 MPa；12.4% 密钥：PRIVATE'
+  const grant = { lines: new Map([[2, createHash('sha256').update(line).digest('hex')]]) }
+  const result = text => reviewedBody([block(text)], grant, { offset: 2, limit: 1 })
+  const visible = readPages(result(`1: PRIVATE\n2: ${line}\n3: PRIVATE`))
+  assert.match(visible, /32\.6 MPa；12\.4%/)
+  assert.doesNotMatch(visible, /PRIVATE/)
+  for (const invalid of ['2: PRIVATE', `1: ${line}`, `2: ${line}\n2: ${line}`]) assert.equal(result(invalid), undefined)
 })
 
 test('模拟：整批已提交，当前通知看不到未来；会话新增不等于请求包含', () => {

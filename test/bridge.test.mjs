@@ -22,7 +22,19 @@ function mount(t, materials) {
       if (id !== session.id) throw Error('PRIVATE')
       return cold
     } },
-    on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name) },
+    on(name, fn) {
+      // Several dormant permissions can guard different Session identities.
+      if (!['session/created', 'session/disposed'].includes(name)) {
+        assert.equal(listeners.has(name), false)
+        listeners.set(name, fn)
+        return () => listeners.delete(name)
+      }
+      const callbacks = listeners.get(name)?.callbacks ?? new Set()
+      callbacks.add(fn)
+      const invoke = session => { for (const cb of callbacks) cb(session) }
+      listeners.set(name, Object.assign(invoke, { callbacks }))
+      return () => { callbacks.delete(fn); if (!callbacks.size) listeners.delete(name) }
+    },
     effect(start) { t.after(start()) }, inject(names, fn) { t.after(fn(ctx)) },
   }
   apply(ctx, { simulation: true, materials })
@@ -45,9 +57,129 @@ function mount(t, materials) {
     ctx.sessions.set(s.id, s)
     listeners.get('session/created')?.(s)
   }
-  return { ctx, session, send, prepare, start, owner, peer, listeners, announce, cold,
+  async function enable(target = session) {
+    ctx.loader = { entries: () => [{ options: { name: '@deepseek-ai/dsh-llm' }, moduleNamespace: { isAgentLoopRequest: () => true } }] }
+    const content = { version: 2, dialogue: true, context: true, materials: [], verifiedAdditions: true }
+    const grant = await send('prepare', { sessionId: target.id, content })
+    assert.ok(grant.ok)
+    const started = await send('start', grant.value)
+    assert.ok(started.ok)
+    const { reader, revision } = started.value
+    assert.ok(reader)
+    return { ...grant.value, reader, revision }
+  }
+  return { ctx, session, send, prepare, start, enable, owner, peer, listeners, announce, cold,
     emit: (event, s = session) => listeners.get('session/event')?.(s, event) }
 }
+
+const question = (seq, text = '测量结果为 35 米') => ({ seq, type: 'user/message', data: {
+  role: 'user', source: { kind: 'user-rpc' }, content: [{ type: 'text', text }],
+} })
+
+test('会话许可与可见读者分离：冷激活、隐藏、保活、重开和分页均核验代次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { ctx, session, enable, send, prepare, announce, emit, peer, owner, listeners } = mount(t)
+  ctx.sessions.clear()
+  const initial = await enable(), { key, reader } = initial
+  assert.equal(controller().snapshot(), null)
+  const waiting = send('watch', initial)
+  assert.ok((await send('hide', { key, reader })).ok)
+  assert.equal((await waiting).ok, false)
+  t.mock.timers.tick(7000)
+  assert.equal((await prepare()).error.code, 'teaching/busy')
+  assert.equal((await send('keep', { key }, peer())).ok, false)
+  assert.equal((await send('resume', { sessionId: session.id, epoch: 1 })).ok, false)
+  assert.equal((await send('resume', { key, epoch: 1 }, peer())).ok, false)
+  announce({ id: 'other', seq: 0 })
+  announce(Object.assign(session, { firstLiveSeq: 5 }))
+  emit(question(5))
+  assert.equal((await send('watch', initial)).ok, false)
+  t.mock.timers.tick(100000)
+  assert.ok((await send('keep', { key })).ok)
+  t.mock.timers.tick(100000)
+  const resumed = (await send('resume', { key, epoch: 1 })).value
+  assert.notEqual(resumed.reader, reader)
+  assert.deepEqual(resumed.view.records.map(row => row.seq), [5])
+  const { id } = resumed.view.records[0].body
+  const current = { key, reader: resumed.reader, revision: resumed.revision }, page = { ...current, id, page: 0 }
+  for (const diff of [{ id: 0 }, { page: 1 }, { page: -1 }, { revision: initial.revision }, { reader }, { extra: 1 }]) {
+    assert.equal((await send('page', { ...page, ...diff })).ok, false)
+  }
+  assert.equal((await send('page', page, peer())).ok, false)
+  assert.equal((await send('page', page)).value.text, '测量结果为 35 米')
+  emit(question(6))
+  assert.equal((await send('page', page)).ok, false)
+  const next = (await send('watch', current)).value
+  const now = { ...page, revision: next.revision }
+  assert.ok((await send('page', now)).ok)
+  t.mock.timers.tick(6001)
+  assert.equal((await send('page', now)).ok, false)
+  assert.equal((await send('watch', current)).ok, false)
+  assert.ok((await send('resume', { key, epoch: 2 })).ok)
+  owner.exit()
+  assert.equal(controller().snapshot(), null)
+  assert.equal(listeners.size, 0)
+  assert.equal((await send('resume', { key, epoch: 3 })).ok, false)
+})
+
+test('切换只留许可：不补历史，未结束的读者、别页及旧代回调均不能影响新观察', async t => {
+  const { ctx, session, enable, send, prepare, announce, listeners, emit } = mount(t)
+  const first = await enable(), { key } = first
+  const old = listeners.get('session/event')
+  const late = send('watch', first)
+  emit(question(5))
+  const hide = send('suspend', { key, epoch: 1 })
+  assert.ok((await hide).ok)
+  assert.equal((await late).ok, false)
+  assert.equal(controller().snapshot(), null)
+  assert.equal((await prepare()).error.code, 'teaching/busy')
+  const other = { id: 'other', seq: 0 }
+  announce(other)
+  const second = await enable(other)
+  old(session, question(6)); emit(question(0, '乙'), other)
+  assert.equal(controller().snapshot().records.length, 1)
+  assert.equal((await send('resume', { key, epoch: 2 })).error.code, 'teaching/busy')
+  assert.ok((await send('suspend', { key: second.key, epoch: 1 })).ok)
+  session.seq = 7
+  assert.ok((await send('foreground', { key, epoch: 3 })).ok)
+  assert.deepEqual(controller().snapshot().records, [])
+  emit(question(7, '甲'))
+  const live = (await send('resume', { key, epoch: 4 })).value
+  assert.deepEqual(live.view.records.map(row => row.seq), [7])
+  assert.equal((await send('suspend', { key, epoch: 1 })).ok, false)
+  assert.equal((await send('hide', { key, reader: first.reader })).ok, false)
+  ctx.sessions.set(session.id, { ...session })
+  emit(question(8))
+  assert.equal(controller().snapshot(), null)
+  assert.equal((await send('resume', { key, epoch: 5 })).ok, false)
+  const replacement = await enable(ctx.sessions.get(session.id))
+  listeners.get('session/disposed')(session)
+  listeners.get('session/created')(session)
+  assert.ok((await send('keep', { key: replacement.key })).ok)
+  assert.ok((await send('stop', { key: replacement.key })).ok)
+  assert.ok((await send('keep', { key: second.key })).ok)
+  listeners.get('session/disposed')(other)
+  assert.equal((await send('keep', { key: second.key })).ok, false)
+})
+
+test('未完成启用、旧协议和失去页面保活的授权均不能恢复正文', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { session, start, enable, send, listeners } = mount(t)
+  const old = await start()
+  assert.equal((await send('resume', { key: old.key, epoch: 1 })).ok, false)
+  assert.equal((await send('page', { ...old, id: 1, page: 0 })).ok, false)
+  assert.ok((await send('stop', { key: old.key })).ok)
+  const content = { version: 2, dialogue: true, context: true, materials: [], verifiedAdditions: true }
+  const pending = (await send('prepare', { sessionId: session.id, content })).value
+  assert.equal((await send('keep', pending)).ok, false)
+  t.mock.timers.tick(6001)
+  assert.equal((await send('start', pending)).ok, false)
+  const { key } = await enable()
+  t.mock.timers.tick(180001)
+  assert.equal((await send('resume', { key, epoch: 1 })).ok, false)
+  assert.equal(listeners.size, 0)
+  assert.equal(controller().snapshot(), null)
+})
 
 test('专用授权只接受本机已审范围，不继承旧许可，预占不读事件，超时销毁', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

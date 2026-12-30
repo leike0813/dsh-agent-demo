@@ -22,5 +22,5 @@
       ]
     }
   },
-  "files": ["index.js", "bridge.mjs", "teaching.mjs", "client.js", "observe.mjs", "context.mjs", "evidence.mjs", "locale", "icon.svg", "cordis.patch.yml"]
+  "files": ["index.js", "bridge.mjs", "teaching.mjs", "client.js", "observe.mjs", "context.mjs", "evidence.mjs", "window.mjs", "locale", "icon.svg", "cordis.patch.yml"]
 }
