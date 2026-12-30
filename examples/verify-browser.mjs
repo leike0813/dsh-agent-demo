@@ -121,25 +121,32 @@ async function stable(page, baseline) {
   assert.ok(actual.every((r, i) => r.every((v, j) => Math.abs(v - baseline[i][j]) <= 1)), '相同尺寸下节点或端口移动')
 }
 
+export async function resizeSidebar(page, width, height, target) {
+  const panel = page.locator('.tp-class')
+  const settle = () => panel.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+  await page.setViewportSize({ width, height })
+  await button(page, '撤销授权').waitFor()
+  await settle()
+  const box = await panel.boundingBox()
+  const handle = await panel.evaluate(el => {
+    const { x, y, height } = el.getBoundingClientRect()
+    for (let i = 0; i < 16; i++) {
+      const at = document.elementFromPoint(x - i, y + height / 2)
+      if (at && /^(col|ew)-resize$/.test(getComputedStyle(at).cursor)) return { x: x - i, y: y + height / 2 }
+    }
+  })
+  assert.ok(handle)
+  await page.mouse.move(handle.x, handle.y)
+  await page.mouse.down()
+  await page.mouse.move(handle.x + box.width - target, handle.y, { steps: 10 })
+  await page.mouse.up()
+  await settle()
+}
+
 async function dimensions(page, expected = [], inspectSize) {
   const panel = page.locator('.tp-class')
   for (const [width, height, target] of [[1920,1080,980], [1280,720,610], [1280,720,370]]) {
-    await page.setViewportSize({ width, height })
-    await button(page, '撤销授权').waitFor()
-    await panel.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
-    const box = await panel.boundingBox()
-    const handle = await panel.evaluate(el => {
-      const { x, y, height } = el.getBoundingClientRect()
-      for (let i = 0; i < 16; i++) {
-        const at = document.elementFromPoint(x - i, y + height / 2)
-        if (at && /^(col|ew)-resize$/.test(getComputedStyle(at).cursor)) return { x: x - i, y: y + height / 2 }
-      }
-    })
-    assert.ok(handle)
-    await page.mouse.move(handle.x, handle.y)
-    await page.mouse.down()
-    await page.mouse.move(handle.x + box.width - target, handle.y, { steps: 10 })
-    await page.mouse.up()
+    await resizeSidebar(page, width, height, target)
     const size = await panel.evaluate(el => [el.clientWidth, el.scrollWidth, el.querySelectorAll('.tp-peek').length])
     console.log(`${width}×${height}：栏宽、内容宽、角色摘录数`, ...size)
     assert.ok(Math.abs(size[0] - target) < 60 && size[1] <= size[0] + 1)
@@ -664,7 +671,7 @@ async function localFailure(page, step) {
   assert.equal(await page.locator('.tp-resource,.tp-evidence,.tp-fragment').count(), 0)
 }
 
-async function run(entry, origin, signal) {
+async function run(entry, origin, signal, { mode, files, resume, exercise }) {
   let browser, page, stage = '启动 Chrome'
   const step = name => { stage = name; console.log('检查：' + name) }
   const close = () => browser?.close().catch(() => {})
@@ -688,6 +695,11 @@ async function run(entry, origin, signal) {
       step(mode === 'preflight' ? '预检模型配置与工作区授权，不发送消息' : '专用会话与工作区授权')
       await open(page)
       await authorize(page)
+      if (exercise) {
+        await exercise({ page, step, send, waitForRound })
+        await revoke(page)
+        return
+      }
       if (mode === 'local') return await localFailure(page, step)
       if (mode === 'workspace') return await workspace(page, step)
       if (files) return await materials(page, step)
@@ -746,7 +758,7 @@ async function run(entry, origin, signal) {
   } catch (error) {
     if (page && !page.isClosed()) console.log('时间轨类别', await page.locator('.tp-history button').evaluateAll(rows => rows.map(r => r.dataset.mark)).catch(() => []))
     console.error('未通过：', stage, error?.name === 'TimeoutError' ? '超时' : '检查失败',
-      error?.stack?.match(/verify-browser\.mjs:\d+:\d+/)?.[0] ?? '')
+      error?.stack?.match(/(?:verify-browser|visual|record)\.mjs:\d+:\d+/)?.[0] ?? '')
     throw Error('浏览器检查失败')
   } finally {
     signal.removeEventListener('abort', close)
@@ -754,9 +766,13 @@ async function run(entry, origin, signal) {
   }
 }
 
-const { files, resume, mode, visual } = browserOptions(process.argv.slice(2))
-assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.NODE_DEBUG, '请关闭调试输出')
-if (liveMode(mode)) assert.ok(process.env.OPENDESIGN_API_KEY?.trim(), '需要已获准的 OPENDESIGN_API_KEY 环境变量')
-const shots = visual && mkdtempSync(files ? 'visual-materials-' : 'visual-dialogue-')
-if (shots) console.log('本次示教区截图目录：', shots)
-await launch({ run, mode })
+let shots
+export async function visit(options) {
+  const { mode, visual, files } = options
+  assert.ok(!process.env.DEBUG && !process.env.PWDEBUG && !process.env.NODE_DEBUG, '请关闭调试输出')
+  if (liveMode(mode)) assert.ok(process.env.OPENDESIGN_API_KEY?.trim(), '需要已获准的 OPENDESIGN_API_KEY 环境变量')
+  shots = visual && mkdtempSync(files ? 'visual-materials-' : 'visual-dialogue-')
+  if (shots) console.log('本次示教区截图目录：', shots)
+  await launch({ run: (entry, origin, signal) => run(entry, origin, signal, options), mode, trace: options.trace })
+}
+if (import.meta.main) await visit(browserOptions(process.argv.slice(2)))

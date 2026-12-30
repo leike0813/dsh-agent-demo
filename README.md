@@ -30,6 +30,12 @@
 | [接入与验证](docs/integration.md) | 事件与数据来源线索、首个验证任务、能力矩阵、工程建议和出处 |
 | [变更计划](openspec/changes/) | 当前变更的提案、规格、设计与任务；本地交接笔记不随仓库分发 |
 
+## 视觉演练与幻灯片
+
+使用与 [Playwright 自动走查](#playwright-自动走查) 相同的本机环境。`node examples/visual.mjs` 用隔离 Desktop Web 宿主加载工作树插件，默认演练 1080p、50% 右栏下的两条完整任务。`node examples/visual.mjs --full` 跑九档尺寸。只使用本地模拟模型，真实工具仅操作临时无敏材料，不需要账号或模型密钥。
+
+打开输出目录 `artifacts/visual/run-*/index.html`，可播放、对照尺寸、查看原图。保留整个目录作为下一次 `--baseline` 的输入。每组自动关服并清理临时工作区；Ctrl+C 可停止。截图、索引和轨迹只在本地保留，确认不再需要后按批次清理。详见[演练与采集说明](docs/visual-rehearsal.md)。
+
 ## 离线验证
 
 在仓库根目录用 Node.js（已用 v24.15.0 验证）运行。不装依赖，不启动 DSH，不需要账号、网络、模型调用或外部服务。

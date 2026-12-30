@@ -13,6 +13,9 @@ import manifest from '../probe/package.json' with { type: 'json' }
 import { browserProfile, liveMode, sampleFile, workspaceFolder } from './browser-profile.mjs'
 import { checkWorkspace, final, knownFile, workspaceArtifacts, workspacePolicy } from './workspace-case.mjs'
 import { checkLocal, localFiles, localRoute, longFile, original } from './local-file-case.mjs'
+import { scenes, replayFiles } from './visual/scenes.mjs'
+
+const rehearsal = mode => Object.hasOwn(scenes, mode)
 
 const manual = process.argv[2] === '--manual'
 const prepare = process.argv[2] === '--prepare'
@@ -27,7 +30,7 @@ const ready = '隔离走查已就绪'
 // Only known artifacts in this invocation's fresh tree; never follow links or remove unknown files.
 function clean(root, dir, pkg, mode) {
   const folder = join(root, 'work', workspaceFolder)
-  const artifacts = mode === 'workspace' ? workspaceArtifacts(folder) : new Map()
+  const artifacts = mode === 'workspace' || rehearsal(mode) ? workspaceArtifacts(folder) : new Map()
   if (mode === 'local') artifacts.set(join(folder, longFile), [original])
   const expected = new Set([join(root, 'web.yml'),
     ...(artifacts.size ? [] : [join(folder, sampleFile)]),
@@ -95,7 +98,8 @@ async function launch(browser) {
     const child = spawn(exe, [import.meta.filename, ...args], {
       cwd: work, windowsHide: true, stdio: ['ignore', manual ? 'pipe' : 'ignore', 'ignore', 'ipc'],
       env: { SystemRoot: process.env.SystemRoot, ELECTRON_RUN_AS_NODE: '1',
-        HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, TEMP: root, TMP: root,
+         HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, TEMP: root, TMP: root,
+        ...(browser?.mode === 'report' && browser.trace && { TEACHING_REPLAY: JSON.stringify(browser.trace) }),
         ...(prepare && { TEACHING_SOURCE: join(homedir(), '.dsh', 'cordis.patch.yml') }),
         ...((browser?.mode === 'preflight' || liveMode(browser?.mode)) && { TEACHING_SOURCE: join(process.env.LOCALAPPDATA,
           'DSH-Teaching-Walkthrough/home/profiles/teaching-walkthrough/cordis.patch.yml') }),
@@ -162,9 +166,9 @@ async function launch(browser) {
         checkLocal(join(work, workspaceFolder))
         console.log('通过：原生写入返回 FS_NOT_REGULAR_FILE，目录和原始记录未变。')
       }
-      if (browser?.mode === 'workspace') {
-        checkWorkspace(join(work, workspaceFolder), final)
-        console.log('通过：两份输入未变，最终报告已核对。')
+      if (browser?.mode === 'workspace' || rehearsal(browser?.mode)) {
+        checkWorkspace(join(work, workspaceFolder), browser.mode === 'recover' ? undefined : final)
+        console.log('通过：两份输入未变，工作区产物已核对。')
       }
       if (check) {
         const after = lstatSync(patch)
@@ -222,7 +226,7 @@ async function verify() {
   if (browser) {
     process.send('隔离浏览器配置')
     extra.push({ id: 'workspace-controller', config: { documentsDirectory: process.cwd() } })
-    if (process.argv[3] === 'local') {
+    if (process.argv[3] === 'local' || rehearsal(process.argv[3])) {
       extra.push({ id: 'llm-pi-ai', disabled: true },
         { id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: localRoute })
     } else if (process.argv[3] !== 'offline') {
@@ -243,10 +247,14 @@ async function verify() {
     patchFiles: [overlay], environment: createLaunchEnvironmentSnapshot(layers) })
   try {
     let policy
-    if (browser && process.argv[3] === 'local') {
+    if (browser && (process.argv[3] === 'local' || rehearsal(process.argv[3]))) {
       process.send('注册本地内存模型')
       const { LlmAdapter } = await load('dsh-llm')
-      policy = localFiles(ctx, LlmAdapter, join(process.cwd(), workspaceFolder))
+      const register = rehearsal(process.argv[3]) ? replayFiles : localFiles
+      mkdirSync(join(process.cwd(), workspaceFolder), { recursive: true })
+      const trace = process.env.TEACHING_REPLAY && JSON.parse(process.env.TEACHING_REPLAY)
+      delete process.env.TEACHING_REPLAY
+      policy = register(ctx, LlmAdapter, join(process.cwd(), workspaceFolder), process.argv[3], trace)
     }
     if (browser && process.argv[3] === 'workspace') {
       process.send('多文件走查范围核对')
