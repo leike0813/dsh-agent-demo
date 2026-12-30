@@ -977,21 +977,30 @@
       }
       // Preserve the start and most recent inputs in a bounded overview. Each
       // block jumps to the original position, including across the omitted span.
-      const visible = groups.length > 4 ? [groups[0], null, ...groups.slice(-2)] : groups
+      const visible = groups.length > 7 ? [groups[0], null, ...groups.slice(-5)] : groups
       const short = { 系统指令: '系统', 开发指令: '开发', 压缩摘要: '摘要', 当前提问: '提问', 工具返回: '返回', 运行上下文: '环境', 未关联: '未知' }
-      const blocks = visible.map(group => {
-        if (!group) return button('…', () => jump(groups[1].i), { key: 'more', 'aria-label': '查看中间消息' })
+      const blocks = visible.map((group, idx) => {
+        if (!group) return button('…', () => jump(groups[1].i), { key: 'more', className: 'tp-block-more', 'aria-label': '查看中间消息' })
         const { source, role, change, i, count } = group
         const name = short[source] ?? (role === 'assistant' ? '模型' : '用户')
         const marker = change === '新增' ? '+' : change === '变化' ? 'Δ' : ''
+        const mid = visible.length > 4 && idx > 0 && idx < visible.length - 2
         return button([marker, name, count > 1 && h('small', { key: 'count' }, ` ×${count}`)], () => jump(i),
           { key: i, className: 'tp-context-block', 'data-source': source, 'data-kind': role, 'data-change': change,
-            'aria-label': `${change ?? ''}${source} · ${name} ×${count}` })
+            'data-mid': mid || undefined, 'aria-label': `${change ?? ''}${source} · ${name} ×${count}` })
+      })
+      const addedParts = []
+      parts.forEach((p, i) => {
+        if (p.role !== 'definition' && changes.get(p.id) === '新增') addedParts.push({ p, i })
       })
       const measured = index(inputTokens) && contextWindow > 0
       const ratio = measured ? Math.min(100, Math.round(inputTokens / contextWindow * 1000) / 10) : 0
       return box('tp-composition', box('tp-blocks', blocks.length ? blocks : !definitions &&
         (request.coverage === '完整' ? '无消息或工具定义' : '组成未确认')),
+        addedParts.length > 0 && box('tp-added-strip',
+          addedParts.slice(-3).map(({ p, i }) => button(`+ ${p.source === '历史消息' ? labels[p.role] : short[p.source] ?? p.source}`,
+            () => jump(i), { key: i, className: 'tp-added-chip', 'data-kind': p.role, 'data-source': p.source })),
+          addedParts.length > 3 && h('span', { className: 'tp-added-more' }, `共 ${addedParts.length} 项`)),
         box('tp-meta', definitions > 0 && button(`工具定义 ${definitions}`, () => jump(firstDefinition), { className: 'tp-definitions' }),
           measured && box('tp-usage-wrap',
             h('span', { className: 'tp-meter', 'aria-hidden': true }, h('span', { style: { width: `${ratio}%` } })),
@@ -1009,6 +1018,7 @@
       const [pages, setPages] = useState([]), [target, load] = useState(0)
       const [query, search] = useState(''), [raw, setRaw] = useState(false)
       const [failed, fail] = useState(false), [hit, choose] = useState(0)
+      const [finding, setFinding] = useState(false)
       const page = pages.length, { id, masked, truncated } = body
       useLayoutEffect(() => {
         if (page > target || page >= body.pages) return
@@ -1042,9 +1052,13 @@
       if (definition && !more && !truncated && !query) {
         try { schema = JSON.parse(text) } catch { /* show the screened text verbatim */ }
       }
+      const showSearch = finding || !!query || body.pages > 1 || text.length > 120
+      const hasBar = showSearch || schema || masked || truncated || body.quoted || text.length > 0
       return h('section', { ref: region, className: 'tp-body' },
-        box('tp-row tp-find', h('input', { type: 'search', placeholder: '查找本项', 'aria-label': '查找本项', maxLength: 128,
-          value: query, onChange: e => { search(e.target.value); choose(0); if (e.target.value) load(body.pages - 1) } }),
+        hasBar && box(showSearch ? 'tp-row tp-find' : 'tp-row tp-find tp-find-slim',
+          showSearch ? h('input', { type: 'search', placeholder: '查找本项', 'aria-label': '查找本项', maxLength: 128,
+            value: query, autoFocus: finding && !query, onChange: e => { search(e.target.value); choose(0); if (e.target.value) load(body.pages - 1) } }) :
+            button('查找', () => setFinding(true), { className: 'tp-find-toggle' }),
           query && button(typeof contents === 'string' ? hit ? '回到首处' : more ? '查找中' : '未找到' : '下一处',
             () => choose(typeof contents === 'string' ? 0 : hit + 1)),
           schema && button(raw ? '描述与参数' : '原始定义', () => setRaw(!raw)),
@@ -1064,11 +1078,12 @@
       const changes = special ?? (compare ? partChanges(request) : new Map())
       const bySeq = new Map(past.map(item => [item.seq, item]))
       const previous = bySeq.get(`R${delta?.from}`)?.request
-      const [active, setActive] = useState(jump), tools = useRef(null), chosen = useRef(null)
+      const [active, setActive] = useState(jump), tools = useRef(null), keptRef = useRef(null), chosen = useRef(null)
       useLayoutEffect(() => { setActive(jump) }, [jump])
       useLayoutEffect(() => {
         if (!chosen.current) return
-        if (parts[active]?.role === 'definition') tools.current.open = true
+        if (parts[active]?.role === 'definition' && tools.current) tools.current.open = true
+        if (delta && changes.get(parts[active]?.id) === '沿用' && keptRef.current) keptRef.current.open = true
         const pane = chosen.current.closest('.tp-evidence')
         pane.scrollTop += chosen.current.getBoundingClientRect().top - pane.getBoundingClientRect().top - 16
       }, [active])
@@ -1081,13 +1096,19 @@
             h('span', { className: 'tp-role-pill', 'data-kind': p.role, 'data-source': p.source }, roleTag),
             change && h('strong', { className: 'tp-change-pill' }, change),
             h('span', { className: 'tp-part-title' }, p.compact ? '应用 · 压缩摘要' : definition ? (p.name ?? '名称不可见') : p.source)),
-          open && (p.body ? bodyView(p.body, readPage, definition) : item?.text ? payload(item, true) : '正文不可用'),
-          item && box('tp-part-foot', button(`定位交接 [${p.seq}]`, () => select(p.seq)))),
+          open && (p.body ? bodyView(p.body, readPage, definition) : item?.text ? payload(item, true) : '正文不可用')),
+          item && button(`定位交接 [${p.seq}]`, () => select(p.seq), { className: 'tp-part-loc' }),
           !open && item?.text && payload(item, true), item?.error && bold(item.error))
       }
-      const messages = [], definitions = []
-      parts.forEach((p, i) => (p.role === 'definition' ? definitions : messages).push(part(p, i)))
-      return box('tp-parts', !parts.length && (request.coverage === '完整' ? '输入为空' : '组成未确认'), messages,
+      const messages = [], kept = [], definitions = []
+      parts.forEach((p, i) => {
+        if (p.role === 'definition') definitions.push(part(p, i))
+        else if (delta && changes.get(p.id) === '沿用') kept.push(part(p, i))
+        else messages.push(part(p, i))
+      })
+      return box('tp-parts', !parts.length && (request.coverage === '完整' ? '输入为空' : '组成未确认'),
+        kept.length > 0 && h('details', { ref: keptRef, className: 'tp-kept-group' }, h('summary', null, `沿用 · ${kept.length} 项`), kept),
+        messages,
         definitions.length > 0 && h('details', { ref: tools, className: 'tp-tools' }, h('summary', null, `工具定义 · ${definitions.length}`), definitions),
         previous?.parts.filter(p => changes.get(p.id) === '移除').map((p, i) => part(p, `old${i}`)),
         delta && delta.omitted.map(seq => button(`未纳入 · 工具返回 [${seq}]`, () => select(seq), { key: seq })))
@@ -1107,9 +1128,12 @@
       }, [last.row.seq, last.index, last.item.id])
       return h(Fade, { area, className: 'tp-resources', vertical: true }, box('tp-stack', resources.map(({ id, history }) => {
         const { item, row, index } = history.at(-1)
-        return button(h('span', null,
-          h('span', { className: 'tp-resource-name' }, objectName(item)),
-          h('span', { className: 'tp-action' }, icon(statusIcons[item.state]), activityLabel(item, row), item.partial && ' · 局部')),
+        const calls = new Set(history.map(e => e.row.call)).size
+        return button(h('span', { className: 'tp-resource-row' },
+          h('span', { className: 'tp-resource-name', title: objectName(item) }, objectName(item)),
+          h('span', { className: 'tp-action' }, icon(statusIcons[item.state]),
+            h('span', { className: 'tp-action-text' }, activityLabel(item, row), item.partial && ' · 局部'),
+            calls > 1 && h('span', { className: 'tp-op-count' }, `×${calls}`))),
         () => openResource(row.seq, index), { key: id, className: 'tp-resource', 'aria-pressed': selected === id, 'data-resource': id,
           onFocus: () => { focused.current = { seq: row.seq, index, resource: item.id } },
           onBlur: () => queueMicrotask(() => { if (!area.current?.contains(document.activeElement)) focused.current = null }),
@@ -1126,10 +1150,20 @@
       const output = answer && latest.lastIndexOf(answer) > call ? answer : null
       const returned = tool && tool.kind !== 'tool_request'
       const operation = returned ? latest.find(item => item.seq === tool.requestSeq) : tool
-      const pending = new Set()
+      const pending = new Set(), calls = [], callMap = new Map()
       for (const item of latest) {
-        if (item.kind === 'tool_request') pending.add(item.seq)
+        if (item.kind === 'tool_request') {
+          pending.add(item.seq)
+          const entry = { call: item.call, name: item.read?.alias ?? item.name ?? `#${item.call}`, mark: 'request', seq: item.seq }
+          callMap.set(item.call, entry)
+          calls.push(entry)
+        }
         if (item.requestSeq !== undefined) pending.delete(item.requestSeq)
+        if (item.kind.startsWith('tool_result_') && callMap.has(item.call)) {
+          const entry = callMap.get(item.call)
+          entry.mark = action(item).mark
+          entry.seq = item.seq
+        }
       }
       function roleCue(role) {
         if (role === 'space' && transfer) return transfer === 'space' ? '已访问' : '已变更'
@@ -1156,10 +1190,15 @@
       }
       const dispatch = box('tp-dispatch',
         box('tp-dispatch-head', bold('任务调度'),
-          pending.size > 0 && h('span', { className: 'tp-pending-badge' }, `${pending.size} 项未见返回`)),
+          pending.size > 0 ? h('span', { className: 'tp-pending-badge' }, `${pending.size} 项待返回`) :
+          calls.length > 0 ? h('span', { className: 'tp-dispatch-stat' }, `调用 ${calls.length} 次`) :
+          request && h('span', { className: 'tp-dispatch-stat' }, `主请求 #${request.id}`)),
+        calls.length > 0 ? box('tp-call-strip',
+          calls.length > 4 && h('span', { className: 'tp-call-more' }, `+${calls.length - 4}`),
+          calls.slice(-4).map(c => button(box('tp-row', icon(c.mark), h('span', null, `#${c.call} ${c.name}`)),
+            () => inspect(c.seq), { key: c.call, className: 'tp-call-chip', 'data-mark': c.mark }))) :
         box('tp-dispatch-body',
-          box('tp-handoff', icon(mark), bold(current.title ?? current.label)),
-          from && box('tp-direction', roles[from], ' → ', roles[to])))
+          from ? box('tp-direction', roles[from], ' → ', roles[to]) : h('span', { className: 'tp-dispatch-idle' }, current.title ?? current.label)))
       const context = box('tp-context', !request ? box('tp-row tp-context-idle', icon('stack'), bold('模型上下文')) :
         button(box('tp-request-body', box('tp-row', icon('stack'), bold(`模型上下文 ${request.id}`), icon('next')),
           partialComparison(request), request.delta && box('tp-row tp-counts', bold(`新增 ${request.delta.added.length}`),
@@ -1378,8 +1417,7 @@
             fixed ? box('tp-row tp-fixed', icon('pin'), '回放') : !stopped && box('tp-live', h('span', { className: 'tp-live-dot', 'aria-hidden': true }), backlog ? `待播 ${backlog}` : '实时'),
             stopped && icon('stop', '已停止接收'), view.windowed && icon('gap', '较早记录已移出'),
             row && frame.turn !== undefined && h('span', { className: 'tp-turn-pill' }, `第 ${frame.turn} 轮`),
-            (gaps.length > 0 || (fixed && !row)) && box('tp-gap', icon('gap', gaps.join('、') || '记录缺失')),
-            button(box('tp-row', icon('stop'), '撤销授权'), stop, { className: 'tp-stop' })),
+            (gaps.length > 0 || (fixed && !row)) && box('tp-gap', icon('gap', gaps.join('、') || '记录缺失'))),
           box('tp-banner',
             box('tp-focal-glyph', icon(current.mark, current.label)),
             h('h2', { className: 'tp-row', 'aria-live': 'polite' },
@@ -1388,7 +1426,8 @@
               row?.missingPendingResult && icon('gap', '缺少返回')),
             current.from && box('tp-route', roles[current.from], ' → ', roles[current.to ?? 'app']),
             button(box('tp-row', icon('view'), h('span', { className: 'tp-toggle-text' }, toggleLabel)), toggle,
-              { className: 'tp-toggle-btn', 'aria-label': toggleLabel, title: `${toggleLabel} (E)`, disabled: !row && !expanded, 'aria-expanded': expanded }))),
+              { className: 'tp-toggle-btn', 'aria-label': toggleLabel, title: `${toggleLabel} (E)`, disabled: !row && !expanded, 'aria-expanded': expanded })),
+          button(box('tp-row', icon('stop'), '撤销授权'), stop, { className: 'tp-stop' })),
         box('tp-main', h(Fade, { className: 'tp-scroll', area: viewport, vertical: true },
           h(Scene, { row: past.at(-1), current, tick, frame, inspect, openResource, selected: reading?.resource && detail?.id })), expanded &&
           (detail ? h(Reader, { key: reading.resource ? `file:${reading.seq}:${reading.index}:${reading.exact}` : `${detail.seq}:${reading.jump ?? ''}`,
@@ -1451,22 +1490,22 @@
 .tp-class [data-mark=gap],.tp-class [data-mark=cancel]{--ink:#b45309;--ink-bg:#fff7ed;--ink-soft:#ffedd5;--ink-ring:rgba(234,88,12,.18)}
 .tp-class :is(.tp-head,.tp-foot,.tp-evidence,.tp-node,.tp-scene){background:#fff;border:1px solid var(--line);border-radius:11px;box-shadow:0 2px 6px #0f172a0b,0 6px 14px #33415508}
 .tp-class :is(.tp-head,.tp-foot){flex:none}
-.tp-class .tp-head{position:relative;overflow:hidden;display:flex;flex-direction:column;border-color:color-mix(in srgb,var(--ink) 32%,var(--line));white-space:nowrap}
-.tp-class .tp-head::before{content:'';display:block;height:4px;flex:none;background:var(--ink)}
+.tp-class .tp-head{position:relative;overflow:hidden;display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:2.1em 2.85em;padding-top:4px;border-color:color-mix(in srgb,var(--ink) 32%,var(--line));white-space:nowrap}
+.tp-class .tp-head::before{content:'';position:absolute;top:0;left:0;right:0;height:4px;background:var(--ink);z-index:2}
 .tp-class .tp-board[data-mark=request] .tp-head::before{background:repeating-linear-gradient(90deg,#2563eb 0 11px,#dbeafe 11px 17px)}
 .tp-class .tp-board[data-mark=fail] .tp-head::before{background:repeating-linear-gradient(-45deg,#dc2626 0 7px,#fca5a5 7px 14px)}
-.tp-class .tp-meta-bar{display:flex;align-items:center;gap:.45em;height:2.15em;padding:0 .6em;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:.86em;overflow:hidden}
+.tp-class .tp-meta-bar{grid-column:1;grid-row:1;display:flex;align-items:center;gap:.4em;padding:0 .55em;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:.85em;overflow:hidden}
 .tp-class .tp-meta-bar>*{flex:none}
-.tp-class .tp-source{background:#1e293b;color:#f8fafc;font-size:.9em;font-weight:700;border-radius:5px;padding:.18em .52em;flex-wrap:nowrap;letter-spacing:.02em}
-.tp-class .tp-live{display:inline-flex;align-items:center;gap:.35em;color:#047857;background:#ecfdf5;border:1px solid #a7f3d0;padding:.14em .52em;border-radius:999px;font-weight:650;font-size:.92em}
+.tp-class .tp-source{background:#1e293b;color:#f8fafc;font-size:.9em;font-weight:700;border-radius:5px;padding:.18em .5em;flex-wrap:nowrap;letter-spacing:.02em}
+.tp-class .tp-live{display:inline-flex;align-items:center;gap:.32em;color:#047857;background:#ecfdf5;border:1px solid #a7f3d0;padding:.14em .5em;border-radius:999px;font-weight:650;font-size:.92em}
 .tp-class .tp-live-dot{width:7px;height:7px;border-radius:50%;background:#059669;flex:none}
-.tp-class .tp-fixed{color:#92400e;background:#fef3c7;border:1px solid #f59e0b;padding:.14em .55em;border-radius:999px;font-size:.92em;font-weight:700;gap:.24em;flex-wrap:nowrap}
+.tp-class .tp-fixed{color:#92400e;background:#fef3c7;border:1px solid #f59e0b;padding:.14em .52em;border-radius:999px;font-size:.92em;font-weight:700;gap:.22em;flex-wrap:nowrap}
 .tp-class .tp-fixed svg{fill:#fbbf24}
-.tp-class .tp-turn-pill{color:#475569;background:#edf2f7;padding:.14em .48em;border-radius:5px;font-weight:600;font-size:.92em}
+.tp-class .tp-turn-pill{color:#475569;background:#edf2f7;padding:.14em .46em;border-radius:5px;font-weight:600;font-size:.92em}
 .tp-class .tp-gap{display:inline-flex;align-items:center;gap:.25em;color:#b91c1c;font-weight:650}
-.tp-class button.tp-stop{margin-inline-start:auto;background:transparent;color:#991b1b;border-color:#e5b4b4;padding:.18em .55em;font-size:.92em;font-weight:600;border-radius:6px}
+.tp-class button.tp-stop{grid-column:2;grid-row:1;align-self:stretch;border-radius:0;border:0;border-left:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;background:#f8fafc;color:#991b1b;padding:0 .65em;font-size:.84em;font-weight:600}
 .tp-class button.tp-stop:hover:not(:disabled){background:#b91c1c;border-color:#b91c1c;color:#fff}
-.tp-class .tp-banner{display:flex;align-items:center;gap:.55em;height:2.95em;padding:0 .65em;background:var(--ink-bg);color:var(--ink);flex-wrap:nowrap;overflow:hidden;transition:background .18s ease}
+.tp-class .tp-banner{grid-column:1 / -1;grid-row:2;display:flex;align-items:center;gap:.5em;padding:0 .6em;background:var(--ink-bg);color:var(--ink);flex-wrap:nowrap;overflow:hidden;transition:background .18s ease}
 .tp-class .tp-focal-glyph{width:2em;height:2em;border-radius:7px;display:grid;place-items:center;flex:none;background:var(--ink);color:#fff;border:1.5px solid var(--ink);box-shadow:0 2px 5px var(--ink-ring)}
 .tp-class .tp-board[data-mark=request] .tp-focal-glyph{background:#fff;color:#1d4ed8;border-style:dashed;border-color:#2563eb}
 .tp-class .tp-banner h2{font-size:1.18em;font-weight:700;gap:.32em;margin-right:auto;flex:1 1 auto;flex-wrap:nowrap;overflow:hidden;text-overflow:ellipsis;color:#0f172a}
@@ -1507,12 +1546,22 @@
 .tp-class :where(.tp-history button,.tp-node[data-lit=false]){--ink:#334155;--ink-bg:#f8fafc;--ink-soft:#e2e8f0;--ink-ring:rgba(51,65,85,.12)}
 .tp-class .tp-slot{align-self:stretch;background:#eef3f9;padding:.42em;display:grid;grid-template-columns:34fr 66fr;grid-template-rows:minmax(0,1fr);gap:.42em;font-size:.94em}
 .tp-class :is(.tp-dispatch,.tp-context){display:grid;align-content:center;gap:.32em;background:#fff;border:1px solid #d2dce9;border-radius:8px;overflow:hidden;padding:.38em .45em}
-.tp-class .tp-dispatch{color:var(--ink);background:color-mix(in srgb,var(--ink-bg) 55%,#fff)}
-.tp-class .tp-dispatch-head{display:flex;align-items:center;justify-content:space-between;gap:.35em;flex-wrap:wrap}
-.tp-class .tp-dispatch-head>strong{font-size:.82em;font-weight:700;color:#475569;letter-spacing:.02em}
-.tp-class .tp-pending-badge{font-size:.76em;font-weight:700;padding:.08em .42em;border-radius:999px;background:#fef3c7;color:#92400e;border:1px solid #f59e0b}
-.tp-class .tp-dispatch-body{display:flex;align-items:center;justify-content:center;gap:.4em;flex-wrap:wrap}
-.tp-class .tp-handoff{font-size:.98em}.tp-class .tp-direction{font-size:.84em;font-weight:600;padding:.08em .45em;border-radius:5px;background:var(--ink-soft);color:var(--ink)}
+.tp-class .tp-dispatch{color:var(--ink);background:color-mix(in srgb,var(--ink-bg) 42%,#fff)}
+.tp-class .tp-dispatch-head{display:flex;align-items:center;justify-content:space-between;gap:.35em;flex-wrap:nowrap}
+.tp-class .tp-dispatch-head>strong{font-size:.82em;font-weight:700;color:#475569;letter-spacing:.02em;white-space:nowrap}
+.tp-class .tp-dispatch-stat{font-size:.78em;font-weight:650;color:#475569;background:#eef3f9;padding:.06em .44em;border-radius:999px;white-space:nowrap}
+.tp-class .tp-dispatch-idle{font-size:.82em;color:#64748b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tp-class .tp-pending-badge{font-size:.76em;font-weight:700;padding:.08em .42em;border-radius:999px;background:#fef3c7;color:#92400e;border:1px solid #f59e0b;white-space:nowrap}
+.tp-class .tp-dispatch-body{display:flex;align-items:center;justify-content:center;gap:.35em;flex-wrap:nowrap;overflow:hidden}
+.tp-class .tp-call-strip{display:flex;align-items:center;gap:.26em;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+.tp-class .tp-call-more{font-size:.76em;font-weight:700;color:#64748b;flex:none}
+.tp-class button.tp-call-chip{flex:none;max-width:11em;padding:.12em .42em;font-size:.78em;font-weight:650;border-radius:5px;background:#fff;border-color:#cbd5e1;color:#334155}
+.tp-class button.tp-call-chip .tp-row{flex-wrap:nowrap;gap:.22em}
+.tp-class button.tp-call-chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tp-class button.tp-call-chip[data-mark=request]{border-style:dashed;border-color:#60a5fa;color:#1d4ed8;background:#eff6ff}
+.tp-class button.tp-call-chip[data-mark=ok]{border-color:#34d399;color:#047857;background:#ecfdf5}
+.tp-class button.tp-call-chip[data-mark=fail]{border-color:#f87171;color:#b91c1c;background:#fef2f2}
+.tp-class .tp-handoff{font-size:.98em}.tp-class .tp-direction{font-size:.82em;font-weight:600;padding:.06em .42em;border-radius:5px;background:var(--ink-soft);color:var(--ink);white-space:nowrap}
 .tp-class .tp-context{container:composition / inline-size;color:#1e3a8a;background:#f7faff;border-color:#b6cbee;align-content:stretch;grid-template-rows:auto minmax(0,1fr)}
 .tp-class .tp-context-idle{justify-content:center;align-self:center;color:#475569}
 .tp-class .tp-counts{margin-inline-start:auto;font-size:.88em;column-gap:.6em}.tp-class .tp-counts strong{color:#047857}
@@ -1522,8 +1571,8 @@
 .tp-class button.tp-peek:hover:not(:disabled){background:#eff6ff;border-color:#93c5fd}
 .tp-class .tp-preview{display:grid;gap:.22em;align-content:center;width:100%}
 .tp-class .tp-preview>strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tp-class .tp-preview .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.46;max-height:min(4lh,100cqh - .6em);text-wrap:pretty}
-.tp-class .tp-result .tp-preview .tp-excerpt[data-vertical=true],.tp-class .tp-preview>strong+.tp-excerpt[data-vertical=true]{max-height:min(4lh,100cqh - 2.35em)}
+.tp-class .tp-preview .tp-excerpt[data-vertical=true]{white-space:pre-wrap;line-height:1.46;max-height:calc(100cqh - .5em);text-wrap:pretty}
+.tp-class .tp-result .tp-preview .tp-excerpt[data-vertical=true],.tp-class .tp-preview>strong+.tp-excerpt[data-vertical=true]{max-height:calc(100cqh - 2.25em)}
 .tp-class .tp-excerpt[data-vertical=true] span,.tp-class .tp-quote{overflow-wrap:anywhere;max-width:100%}
 .tp-class .tp-node[data-role=model] .tp-excerpt{text-align:left;font-size:1.04em;color:#172554}
 .tp-class .tp-waiting{color:#1d4ed8;font-weight:650}
@@ -1544,20 +1593,24 @@
 .tp-class .tp-paper{margin:.4em;background:#f8fafc;border:1px solid var(--line);border-radius:6px;padding:.42em;display:grid;gap:.2em}
 .tp-class .tp-resources{align-self:stretch;min-height:0;overflow-x:hidden;overflow-y:auto;scrollbar-width:thin;overflow-anchor:none;background:#eef3f9}
 .tp-class .tp-resources .tp-stack{display:grid;gap:.28em;padding:.32em}
-.tp-class button.tp-resource{display:grid;width:100%;padding:.24em .42em;border:1px solid #d5dfec;border-inline-start:3.5px solid #94a3b8;border-radius:6px;text-align:start;background:#fff}
+.tp-class button.tp-resource{display:grid;width:100%;padding:.2em .4em;border:1px solid #d5dfec;border-inline-start:3.5px solid #94a3b8;border-radius:6px;text-align:start;background:#fff}
+.tp-class .tp-resource-row{display:grid;gap:.12em;width:100%;align-items:center}
 .tp-class button.tp-resource[aria-pressed=true]{background:#eff6ff;border-color:#2563eb;box-shadow:0 0 0 1px #2563eb}
-.tp-class .tp-resource-name{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:650;font-size:.92em;color:#0f172a}
-.tp-class .tp-resource .tp-action{justify-content:start;gap:.24em;color:#475569;font-size:.84em}
+.tp-class .tp-resource-name{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:650;font-size:.9em;color:#0f172a}
+.tp-class .tp-resource .tp-action{justify-content:start;gap:.24em;color:#475569;font-size:.82em}
+.tp-class .tp-action-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tp-class .tp-op-count{flex:none;font-size:.84em;font-weight:700;padding:.02em .36em;border-radius:999px;background:#e2e8f0;color:#334155}
 .tp-class .tp-resource[data-state=pending]{border-inline-start-color:#2563eb}.tp-class .tp-resource[data-state=pending] .tp-action{color:#1d4ed8}
 .tp-class .tp-resource[data-state=ok]{border-inline-start-color:#059669}.tp-class .tp-resource[data-state=ok] .tp-action{color:#047857}
 .tp-class .tp-resource:is([data-state=missing],[data-state=failed],[data-state=denied]){border-inline-start-color:#dc2626}
 .tp-class .tp-resource:is([data-state=missing],[data-state=failed],[data-state=denied]) .tp-action{color:#b91c1c}
 .tp-class .tp-resource[data-recent=true]{background:#f8fbff}.tp-class .tp-resource[data-recent=true] .tp-action{font-weight:700}
-.tp-class .tp-resource[data-recent=true] .tp-action::after{content:'';margin-inline-start:auto;border-block:.3em solid transparent;border-inline-start:.4em solid currentColor}
+.tp-class .tp-resource[data-recent=true] .tp-action::after{content:'';margin-inline-start:auto;border-block:.28em solid transparent;border-inline-start:.38em solid currentColor}
 .tp-class .tp-cut{display:inline-block;width:2.8em;height:.65em;margin-inline-start:.35em;background:repeating-linear-gradient(-55deg,currentColor 0 1px,transparent 1px 4px);mask-image:linear-gradient(to right,#000,transparent)}
-.tp-class .tp-composition{display:grid;align-content:center;gap:.35em}
-.tp-class :is(.tp-blocks,.tp-meta){display:flex;align-items:center;gap:.3em}
-.tp-class .tp-blocks button{padding:.32em .22em;border-radius:6px;font-size:.86em}
+.tp-class .tp-composition{display:grid;align-content:center;gap:.32em}
+.tp-class :is(.tp-blocks,.tp-meta){display:flex;align-items:center;gap:.26em}
+.tp-class .tp-blocks button{padding:.28em .18em;border-radius:6px;font-size:.84em}
+.tp-class button.tp-block-more{flex:0 0 auto;padding:.28em .38em;color:#64748b;background:#f1f5f9}
 .tp-class button.tp-context-block{flex:1;color:#334155;background:#e2e8f0;border-color:#cbd5e1;font-weight:650;white-space:nowrap}
 .tp-class .tp-context-block[data-kind=user]{color:#1e3a8a;background:#dbeafe;border-color:#bfdbfe}
 .tp-class .tp-context-block[data-kind=assistant]{color:#3730a3;background:#e0e7ff;border-color:#c7d2fe}
@@ -1566,14 +1619,19 @@
 .tp-class .tp-context-block[data-source=压缩摘要]{color:#6b21a8;background:#f3e8ff;border-color:#e9d5ff}
 .tp-class .tp-context-block[data-change=新增]{border-color:#047857;box-shadow:inset 0 -2px 0 #059669}
 .tp-class .tp-context-block[data-change=变化]{border-color:#b45309;box-shadow:inset 0 -2px 0 #d97706}
-.tp-class .tp-meta:not(:empty){justify-content:space-between;color:#475569;gap:.45em;flex-wrap:wrap}
+.tp-class .tp-added-strip{display:flex;align-items:center;gap:.24em;flex-wrap:wrap}
+.tp-class button.tp-added-chip{padding:.08em .44em;font-size:.78em;font-weight:650;border-radius:999px;background:#ecfdf5;border-color:#6ee7b7;color:#065f46;white-space:nowrap}
+.tp-class button.tp-added-chip:hover:not(:disabled){background:#d1fae5;border-color:#059669}
+.tp-class .tp-added-more{font-size:.76em;color:#047857;font-weight:600}
+.tp-class .tp-meta:not(:empty){justify-content:space-between;color:#475569;gap:.4em;flex-wrap:wrap}
 .tp-class button.tp-definitions{padding:.14em .5em;white-space:nowrap;font-size:.84em;font-weight:600;background:#fff;border-color:#93c5fd;color:#1e40af}
-.tp-class .tp-usage-wrap{display:inline-flex;align-items:center;gap:.42em;margin-inline-start:auto}
+.tp-class .tp-usage-wrap{display:inline-flex;align-items:center;gap:.4em;margin-inline-start:auto}
 .tp-class .tp-meter{width:3.4em;height:6px;border-radius:999px;background:#dbeafe;overflow:hidden;flex:none}
 .tp-class .tp-meter>span{display:block;height:100%;background:#1d4ed8;border-radius:999px}
 .tp-class .tp-usage{font-size:.82em;font-weight:600;white-space:nowrap}
 @container composition (max-width:22em){.tp-class .tp-context-block small,.tp-class .tp-meter{display:none}}
-@container composition (max-width:15em){.tp-class .tp-meta{gap:.2em}.tp-class .tp-blocks{gap:.14em}.tp-class .tp-blocks button{font-size:.82em;padding:.24em .1em}}
+@container composition (max-width:19em){.tp-class .tp-context-block[data-mid=true]{display:none}}
+@container composition (max-width:15em){.tp-class .tp-meta{gap:.2em}.tp-class .tp-blocks{gap:.14em}.tp-class .tp-blocks button{font-size:.8em;padding:.22em .1em}}
 .tp-class .tp-fragment{display:grid;grid-template-columns:minmax(0,1fr);text-align:left;padding:.22em .35em;border-block:1px solid color-mix(in srgb,currentColor 16%,transparent)}
 .tp-class .tp-excerpt{white-space:nowrap;overflow:hidden;text-align:left}.tp-class .tp-excerpt span{display:inline-block}
 .tp-class .tp-evidence{flex:none;overflow-x:hidden;overflow-y:auto;height:43%;border-top:4px solid var(--ink);scrollbar-gutter:stable}
@@ -1591,38 +1649,47 @@
 .tp-class .tp-reader-tabs select{font:inherit;font-size:.84em;padding:.18em .4em;border-radius:6px;border:1px solid var(--line);background:#fff;color:#0f172a}
 .tp-class .tp-reader-content{display:grid;gap:.45em}
 .tp-class button.tp-jump-prev{justify-self:start;font-size:.84em;padding:.22em .55em;margin-bottom:.2em;background:#f8fafc}
-.tp-class .tp-parts summary{cursor:pointer;padding:.38em .55em;background:#f8fafc;color:#334155;border-radius:6px;display:flex;align-items:center;gap:.4em;flex-wrap:wrap;font-size:.92em;font-weight:600}
+.tp-class .tp-parts{display:grid;gap:.18em;text-align:start;width:100%}
+.tp-class .tp-parts summary{cursor:pointer;padding:.3em .42em;background:transparent;color:#334155;border-radius:5px;display:flex;align-items:center;gap:.38em;flex-wrap:wrap;font-size:.9em;font-weight:600}
+.tp-class .tp-parts summary:hover{background:#f1f5f9}
 .tp-class .tp-parts summary::-webkit-details-marker{color:#64748b}
-.tp-class .tp-role-pill{display:inline-flex;align-items:center;padding:.08em .46em;border-radius:4px;font-size:.82em;font-weight:700;background:#e2e8f0;color:#334155}
+.tp-class .tp-role-pill{display:inline-flex;align-items:center;padding:.06em .44em;border-radius:4px;font-size:.8em;font-weight:700;background:#e2e8f0;color:#334155}
 .tp-class .tp-role-pill[data-kind=user]{background:#dbeafe;color:#1e3a8a}
 .tp-class .tp-role-pill[data-kind=assistant]{background:#e0e7ff;color:#3730a3}
 .tp-class .tp-role-pill[data-kind=tool]{background:#d1fae5;color:#065f46}
 .tp-class .tp-role-pill[data-kind=definition]{background:#e0f2fe;color:#0369a1}
 .tp-class .tp-role-pill[data-source=运行上下文]{background:#cffafe;color:#155e75}
 .tp-class .tp-role-pill[data-source=压缩摘要]{background:#f3e8ff;color:#6b21a8}
-.tp-class .tp-change-pill{font-size:.8em;padding:.06em .42em;border-radius:4px;background:#047857;color:#fff}
+.tp-class .tp-change-pill{font-size:.78em;padding:.05em .4em;border-radius:4px;background:#047857;color:#fff}
 .tp-class .tp-part[data-change=移除] .tp-change-pill{background:#be123c}
 .tp-class .tp-part[data-change=变化] .tp-change-pill{background:#b45309}
 .tp-class .tp-part-title{color:#1e293b}
-.tp-class .tp-part{padding:.42em .5em;border-radius:8px;border:1px solid #e2e8f0;border-left:3.5px solid #94a3b8;background:#fff;display:grid;gap:.3em}
+.tp-class .tp-part{position:relative;padding:.3em .42em;border-bottom:1px solid #e6edf5;border-left:3px solid #94a3b8;border-radius:0 5px 5px 0;background:transparent;display:grid;gap:.2em}
+.tp-class .tp-part:has(.tp-part-loc)>details>summary{padding-right:7.2em}
+.tp-class button.tp-part-loc{position:absolute;top:.3em;right:.35em;padding:.12em .44em;font-size:.78em;font-weight:600;color:#475569;background:#f8fafc;border-color:#d5dfec;border-radius:5px}
+.tp-class button.tp-part-loc:hover:not(:disabled){color:#1d4ed8;border-color:#93c5fd;background:#eff6ff}
 .tp-class .tp-part[data-change=新增]{border-left-color:#059669;background:#f0fdf7;color:#065f46}
 .tp-class .tp-part[data-change=移除]{border-left-color:#be123c;background:#fff1f2;color:#881337}
 .tp-class .tp-part[data-change=变化]{border-left-color:#d97706;background:#fffbeb}
-.tp-class .tp-part-foot{display:flex;justify-content:flex-end;padding-top:.25em}
-.tp-class .tp-part-foot button{padding:.16em .52em;font-size:.82em}
-.tp-class .tp-body{display:grid;gap:.32em;padding-top:.25em}
-.tp-class .tp-find{background:#f8fafc;padding:.24em .36em;border:1px solid #dbe4ef;border-radius:6px;gap:.32em}
-.tp-class .tp-find input{flex:1 1 7em;color:inherit;background:#fff;border:1px solid var(--line);padding:.2em .42em;font:inherit;font-size:.86em;border-radius:4px}
-.tp-class .tp-find button{padding:.18em .48em;font-size:.82em}
-.tp-class .tp-tag{font-size:.78em;font-weight:600;padding:.12em .42em;border-radius:4px;background:#e2e8f0;color:#475569}
+.tp-class .tp-kept-group{border:1px dashed #cbd5e1;border-radius:7px;background:#f8fafc;overflow:hidden;margin-bottom:.15em}
+.tp-class .tp-kept-group>summary{background:#f1f5f9;color:#475569;font-size:.86em;padding:.32em .55em}
+.tp-class .tp-kept-group>.tp-part{background:#fff}
+.tp-class .tp-body{display:grid;gap:.26em;padding-top:.2em}
+.tp-class .tp-find{background:#f8fafc;padding:.22em .34em;border:1px solid #dbe4ef;border-radius:6px;gap:.28em}
+.tp-class .tp-find-slim{background:transparent;border:0;padding:0;gap:.28em}
+.tp-class button.tp-find-toggle{padding:.12em .42em;font-size:.78em;color:#475569;background:#f8fafc;border-color:#d5dfec}
+.tp-class .tp-find input{flex:1 1 7em;color:inherit;background:#fff;border:1px solid var(--line);padding:.18em .4em;font:inherit;font-size:.85em;border-radius:4px}
+.tp-class .tp-find button{padding:.16em .44em;font-size:.8em}
+.tp-class .tp-tag{font-size:.76em;font-weight:600;padding:.1em .4em;border-radius:4px;background:#e2e8f0;color:#475569}
 .tp-class .tp-evidence mark{color:#713f12;background:#fef08a;padding:0 2px;border-radius:2px}
-.tp-class .tp-tools>summary{background:#eff6ff;color:#1e3a8a;border:1px solid #bfdbfe;font-weight:650}
+.tp-class .tp-tools{margin-top:.15em}
+.tp-class .tp-tools>summary{background:#eff6ff;color:#1e3a8a;border:1px solid #bfdbfe;font-weight:650;padding:.34em .55em}
 .tp-class .tp-compression{display:grid;gap:.5em}.tp-class .tp-compression>.tp-row{color:#6b21a8}
 .tp-class .tp-resource-detail details{border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;background:#fff}
 .tp-class .tp-resource-detail details[open]>summary{background:#eff6ff;color:#1e3a8a;border-bottom:1px solid #dbeafe}
 .tp-class .tp-resource-detail details>.tp-parts{padding:.48em .55em}
-.tp-class .tp-evidence .tp-fragment{padding:.2em 0 0;border:0}
-.tp-class .tp-quote{font-size:1.04em;line-height:1.5;white-space:pre-wrap;padding:.3em .52em;border-left:3px solid currentColor;background:#f8fafc88;border-radius:0 5px 5px 0}
+.tp-class .tp-evidence .tp-fragment{padding:.12em 0 0;border:0}
+.tp-class .tp-quote{font-size:1.02em;line-height:1.48;white-space:pre-wrap;padding:.24em .48em;border-left:2.5px solid color-mix(in srgb,currentColor 45%,transparent);background:transparent}
 .tp-class .tp-foot{display:grid;grid-template-rows:3.1em 2.35em;align-items:center;padding:.35em .55em;gap:.35em}
 .tp-class .tp-controls{justify-content:space-between;gap:.45em;flex-wrap:nowrap;white-space:nowrap}
 .tp-class .tp-transport{display:inline-flex;align-items:center;gap:.2em;padding:.15em;border-radius:8px;background:#f1f5f9;border:1px solid #dbe4ef}
@@ -1667,15 +1734,24 @@
  .tp-class .tp-handoff{flex-direction:column;font-size:.94em}.tp-class .tp-params{font-size:.88em;gap:.15em}
 }
 @container cutaway (min-width:720px){
- .tp-class .tp-scene{min-height:19em;grid-template-columns:minmax(0,1.05fr) 1.8em minmax(0,1.65fr) 1.8em minmax(0,1.08fr) 1.3em minmax(0,1.08fr);grid-template-rows:minmax(0,1fr) 2.25em minmax(0,1fr);grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
+ .tp-class .tp-scene{min-height:19em;grid-template-columns:minmax(0,.86fr) 1.6em minmax(0,1.72fr) 1.6em minmax(0,1.06fr) 1.2em minmax(0,1.24fr);grid-template-rows:minmax(0,1fr) 2.2em minmax(0,1fr);grid-template-areas:'user . app . model model model' 'user . app . wall wall wall' 'user . app . tool . space'}
  .tp-class .tp-board[data-expanded=true] .tp-scene{min-height:17.5em}
- .tp-class .tp-slot{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);gap:.36em}
- .tp-class .tp-dispatch{padding:.3em .45em;gap:.18em}
+ .tp-class .tp-slot{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);gap:.34em}
+ .tp-class .tp-dispatch{padding:.26em .42em;gap:.18em}
  .tp-class .tp-dispatch-body{justify-content:space-between}
  .tp-class .tp-barrier-text{display:inline}
 }
 @container cutaway (min-width:1050px){
- .tp-class .tp-scene{grid-template-columns:minmax(0,1.15fr) 2.2em minmax(0,1.8fr) 2.2em minmax(0,1.15fr) 1.5em minmax(0,1.15fr);padding:.8em}
+ .tp-class .tp-scene{grid-template-columns:minmax(0,.9fr) 2em minmax(0,1.9fr) 2em minmax(0,1.1fr) 1.4em minmax(0,1.32fr);padding:.75em}
+ .tp-class .tp-resource-row{grid-template-columns:minmax(0,1fr) auto;gap:.45em}
+ .tp-class .tp-resource .tp-action{justify-content:end;white-space:nowrap;flex:none}
+ .tp-class .tp-resource[data-recent=true] .tp-action::after{margin-inline-start:.2em}
+}
+@container teaching (min-width:820px){
+ .tp-class .tp-head{grid-template-columns:auto minmax(0,1fr) auto;grid-template-rows:2.95em}
+ .tp-class .tp-meta-bar{grid-column:1;grid-row:1;border-bottom:0;border-right:1px solid #e2e8f0}
+ .tp-class .tp-banner{grid-column:2;grid-row:1}
+ .tp-class button.tp-stop{grid-column:3;grid-row:1;border-bottom:0}
 }
 @container teaching (max-width:1159px){
  .tp-class .tp-main:has(.tp-evidence) .tp-slot{font-size:.88em;gap:.25em;padding:.28em}
